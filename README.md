@@ -29,7 +29,7 @@ mySPiKE/
 ## 환경
 
 - Python 3.10 이상. `validate_dataset.py`, `preprocess.py`와 `make_profiles.py`의 원시 프로필 단계는 **표준 라이브러리만** 사용한다 (별도 설치 없이 실행 가능).
-- `make_profiles.py`의 LLM 단계(`item_llm`, `aux_llm`)는 `openai` 패키지(`requirements.txt`)와 llama.cpp 서버가 필요하다 (아래 「LLM 서버」).
+- `make_profiles.py`의 LLM 단계(`item_llm`, `aux_llm`, `user_llm`)는 `openai` 패키지(`requirements.txt`)와 llama.cpp 서버가 필요하다 (아래 「LLM 서버」).
 - 테스트: 가상환경을 만들고 `pip install -r requirements.txt` 후 `pytest`. LLM 단계 테스트는 가짜 서버를 쓰므로 실제 서버가 없어도 된다.
   ```bash
   python3 -m venv .venv && .venv/bin/pip install -r requirements.txt && .venv/bin/python -m pytest
@@ -66,14 +66,17 @@ python validate_dataset.py data/<domain>/raw [--json report.json]
 # 전처리 (내부에서 검증을 다시 실행, 에러가 있으면 중단)
 python preprocess.py data/<domain> --version v1
 
-# 프로필 생성 (현재 구현된 단계: item_raw, item_llm, aux_raw, aux_llm). 이 순서로 실행한다
+# 프로필 생성 (현재 구현된 단계: item_raw, item_llm, aux_raw, aux_llm, user_raw, user_llm)
 python make_profiles.py data/<domain> --prep v1 --config configs/profile/qwen3-4b.json --stage item_raw
 python make_profiles.py data/<domain> --prep v1 --config configs/profile/qwen3-4b.json --stage item_llm
 python make_profiles.py data/<domain> --prep v1 --config configs/profile/qwen3-4b.json --stage aux_raw
 python make_profiles.py data/<domain> --prep v1 --config configs/profile/qwen3-4b.json --stage aux_llm
+python make_profiles.py data/<domain> --prep v1 --config configs/profile/qwen3-4b.json --stage user_raw
+python make_profiles.py data/<domain> --prep v1 --config configs/profile/qwen3-4b.json --stage user_llm
 #   출력: data/<domain>/profile/v1_qwen3-4b/  (폴더 이름 = <prep 버전>_<설정 파일 이름>)
-#   LLM 단계(item_llm, aux_llm)는 prompts/<domain>.json과 실행 중인 llama-server가 필요하다
-#   aux_raw는 item_llm이 끝나야 실행된다 (아이템 LLM 프로필을 넣으므로)
+#   LLM 단계(item_llm, aux_llm, user_llm)는 prompts/<domain>.json과 실행 중인 llama-server가 필요하다
+#   aux_raw와 user_raw는 item_llm이 끝나야 실행된다 (아이템 LLM 프로필을 넣으므로). aux와 user는 서로 독립
+#   같은 폴더에 make_profiles.py를 두 개 동시에 돌리지 않는다 (meta.json 기록이 서로 덮어써질 수 있음)
 #   종료 코드: 0 성공 / 2 설정 오류 / 3 prep·추적 오류 / 4 미완료 (일부 실패) / 5 서버 오류
 #   완료된 단계는 건너뛴다. 다시 만들려면 출력 파일을 직접 지운다.
 #   LLM 단계가 중간에 멈추거나 미완료로 끝나면 같은 명령으로 다시 실행한다 (성공한 것은 건너뜀).

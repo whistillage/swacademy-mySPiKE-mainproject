@@ -371,6 +371,24 @@ def test_generate_trims_the_longest_reviews():
     assert body["messages"] == mp.chat_messages("Be brief.", mp.replace_spans(text, spans, cut))
 
 
+def test_generate_trims_reviews_spread_over_user_lines():
+    """A user raw profile has its reviews on several lines: the same cut, every line and item profile kept."""
+    p = mp.Prep(meta={}, item_ids=["I1", "I2", "I3"], item_names=["A", "B", "C"], aux_ids=[], aux_names=[],
+                user_ids=["U1"], relations=[], kg=[], item_reviews={})
+    pairs = {0: [REVIEWS[0]], 1: [REVIEWS[1]], 2: [REVIEWS[2]]}
+    text, spans = mp.user_raw_profile(p, 0, pairs, ["P one.", "P two.", "P three."], 2020, 5, "all")
+    full = prompt_tokens_of(text)
+    settings = dataclasses.replace(SETTINGS, max_tokens=10, context_length=full - 20 + 10)
+    server = FakeServer()
+    out, _ = gen(server, settings, text, spans)
+    assert (out.status, out.trimmed, out.prompt_tokens) == ("ok", True, full - 20)
+    cut = [" ".join(REVIEWS[0].split()[:25]) + "...", REVIEWS[1], " ".join(REVIEWS[2].split()[:25]) + "..."]
+    sent = server.chat_bodies()[0]["messages"][1]["content"]
+    assert sent == mp.replace_spans(text, spans, cut)
+    assert [line.split(" User comments ")[0] for line in sent.splitlines()] == [
+        "User's interacted items are:", "- P one.", "- P two.", "- P three."]
+
+
 def test_generate_trim_recounts_until_it_fits():
     """When the joined text counts more tokens than its parts, the room shrinks and the cut is redone."""
     text, spans = mp.assemble([SENTENCE], REVIEWS)
@@ -763,3 +781,69 @@ def test_aux_llm_rerun_skips(aux_stage, capsys):
     sent = len(aux_stage.server.chat_bodies())
     assert aux_stage.cli("aux_llm") == 0
     assert "이미 완료되어 건너뜁니다" in capsys.readouterr().out and len(aux_stage.server.chat_bodies()) == sent
+
+
+# ---------------------------------------------------------------- the user_llm stage (same code as item_llm)
+
+@pytest.fixture
+def user_stage(stage) -> Stage:
+    """The toy domain with item_llm and user_raw done (3 users)."""
+    assert stage.cli() == 0 and stage.cli("user_raw") == 0
+    stage.server = FakeServer()
+    return stage
+
+
+def test_user_llm_writes_log_final_profiles_and_meta(user_stage):
+    assert user_stage.cli("user_llm") == 0
+    raw = user_stage.jsonl("raw/user_raw_profiles.jsonl")
+    final = user_stage.jsonl("llm/user_llm_profiles.jsonl")
+    assert [(r["user_idx"], r["user_id"]) for r in final] == [(0, "U1"), (1, "U2"), (2, "U3")]
+    assert list(final[0]) == ["user_idx", "user_id", "text"]
+
+    lines = user_stage.jsonl("llm/user_llm_log.jsonl")
+    assert sorted(line["user_idx"] for line in lines) == [0, 1, 2]
+    assert all(line["status"] == "ok" and line["raw_sha256"] == mp.text_hash(raw[line["user_idx"]]["text"])
+               for line in lines)
+    bodies = user_stage.server.chat_bodies()                     # the user prompt + the user raw profile
+    assert sorted(b["messages"][1]["content"] for b in bodies) == sorted(r["text"] for r in raw)
+    assert all(b["messages"][0]["content"] == "Summarize the user." for b in bodies)
+
+    meta = user_stage.meta()
+    rec = meta["stages"]["user_llm"]
+    assert (rec["status"], rec["count"], rec["prompt"]) == ("done", 3, "Summarize the user.")
+    assert list(rec["config"]) == list(mp.LLM_CONFIG_KEYS)
+    assert rec["inputs"] == {"raw/user_raw_profiles.jsonl": mp.file_hash(user_stage.out / "raw/user_raw_profiles.jsonl")}
+    assert rec["output"] == mp.file_hash(user_stage.out / "llm/user_llm_profiles.jsonl")
+    log = (user_stage.out / "profile.log").read_text(encoding="utf-8")
+    assert "[user_llm] 완료: 3개" in log and "단어 제한(100)" in log and "review_spans가 없어" not in log
+
+
+def test_user_llm_needs_user_raw(stage, capsys):
+    assert stage.cli() == 0                                      # item_llm done, user_raw not run
+    assert stage.cli("user_llm") == 3
+    assert "user_raw 단계가 끝나지 않았습니다" in capsys.readouterr().out
+
+
+def test_user_llm_trims_the_reviews_of_a_long_user(user_stage):
+    raw = {r["user_id"]: r for r in user_stage.jsonl("raw/user_raw_profiles.jsonl")}
+    u3 = raw["U3"]                                               # two lines, one review each ("u3 on i3", "u3 on i4")
+    full = prompt_tokens_of(u3["text"], "Summarize the user.")
+    user_stage.set_config(context_length=full - 2 + 10, max_tokens=10)   # U3 is 2 tokens too long
+    assert user_stage.cli("user_llm") == 0
+    line = next(l for l in user_stage.jsonl("llm/user_llm_log.jsonl") if l["user_idx"] == u3["user_idx"])
+    assert (line["status"], line["trimmed"], line["prompt_tokens"]) == ("ok", True, full - 2)
+    sent = next(b["messages"][1]["content"] for b in user_stage.server.chat_bodies()
+                if b["messages"][1]["content"].count("\n- ") == 2)
+    assert sent == mp.replace_spans(u3["text"], u3["review_spans"], ["u3 on...", "u3 on..."])
+    assert user_stage.meta()["stages"]["user_llm"]["stats"]["trimmed"] >= 1
+
+
+def test_user_llm_warns_when_raw_profiles_have_no_spans(user_stage):
+    raw = user_stage.out / "raw/user_raw_profiles.jsonl"
+    rows = [{k: v for k, v in r.items() if k != "review_spans"} for r in user_stage.jsonl("raw/user_raw_profiles.jsonl")]
+    raw.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
+    meta = user_stage.meta()
+    meta["stages"]["user_raw"]["output"] = mp.file_hash(raw)
+    (user_stage.out / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    assert user_stage.cli("user_llm") == 0
+    assert "review_spans가 없어" in (user_stage.out / "profile.log").read_text(encoding="utf-8")

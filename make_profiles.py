@@ -7,9 +7,9 @@
 The command line takes only paths and the stage; every other setting lives in the config file
 (design chapter 9). The output folder name is <prep version>_<config file name> (design 8.1).
 
-Implemented stages: item_raw, item_llm, aux_raw, aux_llm, user_raw.
+Implemented stages: item_raw, item_llm, aux_raw, aux_llm, user_raw, user_llm (not yet: embed, all).
 
-Output (design chapter 8), <kind> = item | aux:
+Output (design chapter 8), <kind> = item | aux | user:
     profile/<version>_<method>/raw/item_raw_profiles.jsonl   {"item_idx", "item_id", "text", "review_spans"} per line
     profile/<version>_<method>/raw/aux_raw_profiles.jsonl    {"aux_idx", "aux_id", "text"} per line
     profile/<version>_<method>/raw/user_raw_profiles.jsonl   {"user_idx", "user_id", "text", "review_spans"} per line
@@ -844,6 +844,7 @@ STAGE_CONFIG_KEYS = {
     "aux_raw": ("seed", "aux_item_cap"),
     "aux_llm": LLM_CONFIG_KEYS,
     "user_raw": ("seed", "user_item_cap", "user_review_mode"),
+    "user_llm": LLM_CONFIG_KEYS,
 }
 
 ITEM_RAW_INPUTS = ("item_list.csv", "aux_list.csv", "user_list.csv", "relation_list.csv", "kg.csv",
@@ -1121,7 +1122,7 @@ STAGE_RUNNERS["user_raw"] = run_user_raw
 
 # ---------------------------------------------------------------- LLM stages: run, log, resume (design 6.6)
 
-LLM_STAGES = {"item_llm": "item", "aux_llm": "aux"}   # stage -> entity kind (user_llm later)
+LLM_STAGES = {"item_llm": "item", "aux_llm": "aux", "user_llm": "user"}   # stage -> entity kind
 REVIEW_KINDS = ("item", "user")                       # kinds whose raw profiles carry review_spans (design 8.2)
 WORD_LIMITS = {"item": 150, "aux": 150, "user": 100}  # design 7.1; the limits are written in the prompts
 FAILED_STATUSES = ("too_long", "content_failed", "transient_failed")
@@ -1365,8 +1366,15 @@ def run_aux_llm(run: "Run", http_client=None, sleep=asyncio.sleep):
     asyncio.run(run_llm_stage(run, "aux_llm", http_client, sleep))
 
 
+def run_user_llm(run: "Run", http_client=None, sleep=asyncio.sleep):
+    """Stage user_llm: raw/user_raw_profiles.jsonl -> llm/user_llm_profiles.jsonl (design chapter 6). Long
+    inputs get the user's own reviews trimmed, over all the lines of the profile (design 6.4 rule 3)."""
+    asyncio.run(run_llm_stage(run, "user_llm", http_client, sleep))
+
+
 STAGE_RUNNERS["item_llm"] = run_item_llm
 STAGE_RUNNERS["aux_llm"] = run_aux_llm
+STAGE_RUNNERS["user_llm"] = run_user_llm
 
 
 # ---------------------------------------------------------------- run
