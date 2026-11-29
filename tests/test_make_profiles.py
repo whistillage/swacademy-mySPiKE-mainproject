@@ -560,6 +560,89 @@ def _edges(p, item):
     return forward, reverse
 
 
+# ---------------------------------------------------------------- aux raw profiles
+
+REL_NATIONALITY = mp.Relation("nationality", "aux", "aux", "{head} has the nationality {tails}",
+                              "{tail} is the nationality of {head}")
+REL_INFLUENCED = mp.Relation("influenced", "aux", "aux", "{head} influenced {tails}", "{tail} was influenced by {head}")
+
+
+def test_build_aux_raw_profiles(toy_prep):
+    p = mp.load_prep(toy_prep)
+    assert mp.build_aux_raw_profiles(p, ["P1", "P2", "P3", "P4"], seed=2020, item_cap=5) == [
+        "Entity name 'Author One' is associated with the following works:\n"
+        "- 'Author One' is credited as the author of 'Book One'. P1\n"
+        "- 'Author One' is credited as the author of 'Book Two'. P2",
+        "Entity name 'Genre Two' is associated with the following works:\n"
+        "- 'Genre Two' is credited as the author of 'Book Three'. P3\n"
+        "- 'Genre Two' is credited as the author of 'Book Four'. P4",
+    ]
+
+
+def test_aux_edges(toy_prep):
+    p = mp.load_prep(toy_prep)
+    links, forward, reverse = mp.aux_edges(p)
+    assert links == [{0: [0], 1: [0]}, {2: [0], 3: [0]}]      # the item -> item triple is not an aux link
+    assert forward == [[], []] and reverse == [[], []]
+
+
+def test_aux_raw_items_sorted_by_item_id_and_picked_per_aux():
+    p = small_prep([REL_AUTHOR], [f"Book {k}" for k in range(7)], ["Maguire"])
+    p.item_ids = ["I9", "I10", "I11", "I12", "I13", "I14", "I15"]   # item_id order: I10 ... I15, then I9
+    p.aux_ids = ["res:Maguire"]
+    links, profiles = {i: [0] for i in range(7)}, [f"P{i}" for i in range(7)]
+
+    def picked(text):
+        return [line.rsplit(" ", 1)[1] for line in text.splitlines()[1:]]
+
+    candidates = sorted(range(7), key=lambda i: p.item_ids[i])
+    assert candidates == [1, 2, 3, 4, 5, 6, 0]
+    expected = mp.pick(candidates, 5, mp.entity_rng(2020, "aux", "res:Maguire"))
+    assert picked(mp.aux_raw_profile(p, 0, links, [], [], profiles, 2020, 5)) == [f"P{i}" for i in expected]
+    # within the cap: all of them, in item_id order
+    assert picked(mp.aux_raw_profile(p, 0, links, [], [], profiles, 2020, 7)) == [f"P{i}" for i in candidates]
+
+
+def test_aux_raw_several_relations_to_one_item():
+    """Every sentence of the pair in rel_idx order, the item's profile once (book: 44 such pairs)."""
+    p = small_prep([REL_AUTHOR, REL_GENRE], ["Wicked"], ["Maguire"])
+    assert mp.aux_raw_profile(p, 0, {0: [1, 0]}, [], [], ["P0"], 2020, 5).splitlines()[1] == \
+        "- 'Maguire' is credited as the author of 'Wicked'. 'Maguire' is the subject of 'Wicked'. P0"
+
+
+def test_aux_raw_aux_to_aux_sentences():
+    """Design 5.3: one last paragraph, forward sentences (this aux as head, tails joined) then reverse ones."""
+    # item 0 Wicked; aux nodes 1 Maguire, 2 Irish, 3 American, 4 Baum
+    p = small_prep([REL_AUTHOR, REL_GENRE, REL_NATIONALITY, REL_INFLUENCED], ["Wicked"],
+                   ["Maguire", "Irish", "American", "Baum"])
+    p.kg = [(0, 0, 1), (0, 1, 2), (0, 1, 3), (0, 1, 4),
+            (1, 2, 2), (1, 2, 3), (4, 3, 1)]           # Maguire: nationality Irish, American; Baum influenced him
+    maguire, irish, american, baum = mp.build_aux_raw_profiles(p, ["P0"], 2020, 5)
+    assert maguire.splitlines() == [
+        "Entity name 'Maguire' is associated with the following works:",
+        "- 'Maguire' is credited as the author of 'Wicked'. P0",
+        "'Maguire' has the nationality 'American', and 'Irish'. 'Maguire' was influenced by 'Baum'.",
+    ]
+    assert irish.splitlines()[1:] == ["- 'Irish' is the subject of 'Wicked'. P0",
+                                      "'Irish' is the nationality of 'Maguire'."]
+    assert baum.splitlines()[-1] == "'Baum' influenced 'Maguire'."
+
+
+def test_aux_raw_item_profile_used_as_it_is():
+    """Newlines and quotes inside an item LLM profile are not touched (book has one profile with a newline)."""
+    p = small_prep([REL_AUTHOR], ["W"], ["M"])
+    assert mp.aux_raw_profile(p, 0, {0: [0]}, [], [], ["First part.\n*Core theme*: 'x'"], 2020, 5) == (
+        "Entity name 'M' is associated with the following works:\n"
+        "- 'M' is credited as the author of 'W'. First part.\n*Core theme*: 'x'")
+
+
+def test_aux_raw_without_linked_items_is_prep_error():
+    p = small_prep([REL_AUTHOR], ["W"], ["M", "Lonely"])
+    p.kg = [(0, 0, 1)]                                 # aux 1 (A1) is never the tail of an item -> aux triple
+    with pytest.raises(mp.PrepError, match="aux A1"):
+        mp.build_aux_raw_profiles(p, ["P0"], 2020, 5)
+
+
 # ---------------------------------------------------------------- output and tracking
 
 def run_cli(domain: Path, config: Path, stage="item_raw") -> int:

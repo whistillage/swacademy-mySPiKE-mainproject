@@ -431,6 +431,66 @@ def build_item_raw_profiles(prep: Prep, seed: int, review_cap: int, with_spans: 
     return profiles if with_spans else [text for text, _ in profiles]
 
 
+# ---------------------------------------------------------------- aux raw profiles
+
+def aux_head(prep: Prep, aux: int) -> str:
+    """Design 5.2: the author's head sentence. Kept as it is for every domain for now; "works" fits books
+    best (improvements 4.9)."""
+    return f"Entity name {quote(prep.aux_names[aux])} is associated with the following works:"
+
+
+def aux_edges(prep: Prep) -> tuple:
+    """Per aux_idx: links {item: [rel_idx, ...]} from item -> aux triples with this aux as tail, forward
+    [(rel_idx, tail aux node)] and reverse [(head aux node, rel_idx)] from aux -> aux triples.
+    aux -> item triples are not allowed by the spec and are not read."""
+    n_aux = len(prep.aux_names)
+    links = [{} for _ in range(n_aux)]
+    forward = [[] for _ in range(n_aux)]
+    reverse = [[] for _ in range(n_aux)]
+    for head, rel, tail in prep.kg:
+        if prep.is_item(tail):
+            continue
+        aux = tail - prep.n_items
+        if prep.is_item(head):
+            links[aux].setdefault(head, []).append(rel)
+        else:
+            forward[head - prep.n_items].append((rel, tail))
+            reverse[aux].append((head, rel))
+    return links, forward, reverse
+
+
+def aux_raw_profile(prep: Prep, aux: int, links: dict, forward: list, reverse: list, item_profiles: list,
+                    seed: int, item_cap: int) -> str:
+    """Design 5.2 / 5.3: one aux's raw profile.
+
+    - the head sentence, then one line per picked item: "- " + the reverse sentences of every relation
+      linking that item to this aux (rel_idx order) + " " + the item's LLM profile, used as it is
+    - items: the distinct items pointing to this aux, sorted by item_id; at most item_cap of them, picked
+      with the aux's own generator (design 4.3)
+    - aux -> aux sentences, forward (this aux as head) then reverse (as tail), as one paragraph on a last line
+    links: {item: [rel_idx]}; forward: [(rel_idx, tail aux node)]; reverse: [(head aux node, rel_idx)]."""
+    node = prep.n_items + aux
+    candidates = sorted(links, key=lambda item: prep.item_ids[item])
+    if not candidates:
+        # every aux is the tail of an item -> aux triple (spec required condition 2, preprocessing 5.4)
+        raise PrepError(f"aux {prep.aux_ids[aux]}: 연결된 아이템이 없어 프로필을 만들 수 없습니다")
+    lines = [aux_head(prep, aux)]
+    for item in pick(candidates, item_cap, entity_rng(seed, "aux", prep.aux_ids[aux])):
+        sentences = reverse_sentences(prep, node, [(item, rel) for rel in links[item]])
+        lines.append("- " + " ".join(sentences) + " " + item_profiles[item])
+    aux_sentences = forward_sentences(prep, node, forward) + reverse_sentences(prep, node, reverse)
+    if aux_sentences:
+        lines.append(" ".join(aux_sentences))
+    return "\n".join(lines)
+
+
+def build_aux_raw_profiles(prep: Prep, item_profiles: list, seed: int, item_cap: int) -> list:
+    """Aux raw profile texts indexed by aux_idx. item_profiles: the item LLM profile texts by item_idx."""
+    links, forward, reverse = aux_edges(prep)
+    return [aux_raw_profile(prep, a, links[a], forward[a], reverse[a], item_profiles, seed, item_cap)
+            for a in range(len(prep.aux_names))]
+
+
 # ---------------------------------------------------------------- LLM server: client, token count, pre-check
 
 # The LLM stages talk to llama.cpp's llama-server: chat through its OpenAI-compatible API (/v1), token
