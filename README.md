@@ -11,6 +11,7 @@ mySPiKE/
 ├── preprocess.py           raw/ -> prep/<version>/                       (Step 2)
 ├── make_profiles.py        prep/<version>/ -> profile/<version>_<method>/ (Step 3)
 ├── configs/profile/        one JSON file per profile method, e.g. qwen3-4b.json
+├── prompts/                LLM prompts per domain, e.g. book.json (_sample.json: template)
 ├── tools/                  one-off helpers (e.g. author book data -> spec format)
 ├── tests/                  pytest
 ├── docs/                   design documents (PDF)
@@ -20,6 +21,7 @@ mySPiKE/
         ├── prep/<ver>/     preprocessing output
         └── profile/<ver>_<method>/   profiles + embeddings (Step 3)
             ├── raw/        item_raw_profiles.jsonl ...
+            ├── llm/        item_llm_log.jsonl, item_llm_profiles.jsonl ...
             ├── meta.json   prep hash, per-stage config / inputs / stats
             └── profile.log
 ```
@@ -27,10 +29,33 @@ mySPiKE/
 ## 환경
 
 - Python 3.10 이상. `validate_dataset.py`, `preprocess.py`와 `make_profiles.py`의 원시 프로필 단계는 **표준 라이브러리만** 사용한다 (별도 설치 없이 실행 가능).
-- 테스트: 가상환경을 만들고 `pip install -r requirements.txt` 후 `pytest`
+- `make_profiles.py`의 LLM 단계(`item_llm`)는 `openai` 패키지(`requirements.txt`)와 llama.cpp 서버가 필요하다 (아래 「LLM 서버」).
+- 테스트: 가상환경을 만들고 `pip install -r requirements.txt` 후 `pytest`. LLM 단계 테스트는 가짜 서버를 쓰므로 실제 서버가 없어도 된다.
   ```bash
   python3 -m venv .venv && .venv/bin/pip install -r requirements.txt && .venv/bin/python -m pytest
   ```
+
+## LLM 서버 (llama.cpp)
+
+LLM 단계는 llama.cpp의 `llama-server`(OpenAI 호환 API)에 요청한다. 토큰 수도 서버의 API(`/apply-template`, `/tokenize`, `/detokenize`)로 세므로 토크나이저는 따로 받지 않는다 (「LLM 프로필 설계서」 6.1절, 6.4절).
+
+| 항목 | 사용한 것 (book, RTX 5060 8GB) |
+|---|---|
+| llama.cpp | 릴리스 `b12843`, `llama-b12843-bin-ubuntu-cuda-12.8-x64.tar.gz` + `cudart-llama-b12843-bin-ubuntu-cuda-12.8-x64.tar.gz` ([github.com/ggml-org/llama.cpp/releases](https://github.com/ggml-org/llama.cpp/releases)). cudart 파일(`*.so.12`)을 `llama-server`와 같은 폴더에 둔다 |
+| 모델 | Hugging Face `Qwen/Qwen3-4B-GGUF`, 리비전 `bc640142c66e1fdd12af0bd68f40445458f3869b`, 파일 `Qwen3-4B-Q4_K_M.gguf` (2,497,280,256바이트) |
+| 모델 SHA-256 | `7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5` |
+
+```bash
+# 서버 실행 (llama-server가 있는 폴더에서)
+LD_LIBRARY_PATH=. ./llama-server -m Qwen3-4B-Q4_K_M.gguf --alias Qwen3-4B --jinja -ngl 99 \
+    -c 32768 --parallel 4 --host 127.0.0.1 --port 8080
+```
+
+- `--alias`: 설정 파일의 `model`과 같은 이름. `make_profiles.py`가 시작할 때 확인한다.
+- `--jinja`: 모델의 대화 형식을 쓴다. 사고 모드 끄기(`enable_thinking`)가 이것으로 전달된다.
+- **`-c`는 `--parallel` × 설정의 `context_length` 이상.** 슬롯 4개 × 8192 = 32768. 슬롯당 문맥이 `context_length`보다 작으면 시작할 때 멈춘다. `--parallel`은 설정의 `concurrency`와 같게 둔다.
+- 서버 주소는 설정의 `base_url`(`http://localhost:8080/v1`). API 키는 설정의 `api_key_env`가 가리키는 환경변수(`LLAMA_API_KEY`)에서 읽고, 없으면 아무 값을 보낸다 (로컬 서버는 확인하지 않음).
+- book에서 GPU 메모리 약 7.2GB, 아이템 8,475개에 2시간 15분이 걸렸다.
 
 ## 사용법
 
@@ -41,12 +66,15 @@ python validate_dataset.py data/<domain>/raw [--json report.json]
 # 전처리 (내부에서 검증을 다시 실행, 에러가 있으면 중단)
 python preprocess.py data/<domain> --version v1
 
-# 프로필 생성 (현재 구현된 단계: item_raw)
+# 프로필 생성 (현재 구현된 단계: item_raw, item_llm)
 python make_profiles.py data/<domain> --prep v1 --config configs/profile/qwen3-4b.json --stage item_raw
+python make_profiles.py data/<domain> --prep v1 --config configs/profile/qwen3-4b.json --stage item_llm
 #   출력: data/<domain>/profile/v1_qwen3-4b/  (폴더 이름 = <prep 버전>_<설정 파일 이름>)
-#   종료 코드: 0 성공 / 2 설정 오류 / 3 prep·추적 오류
+#   item_llm은 prompts/<domain>.json과 실행 중인 llama-server가 필요하다
+#   종료 코드: 0 성공 / 2 설정 오류 / 3 prep·추적 오류 / 4 미완료 (일부 실패) / 5 서버 오류
 #   완료된 단계는 건너뛴다. 다시 만들려면 출력 파일을 직접 지운다.
-#   설정을 바꾸려면 새 이름의 설정 파일을 만든다 (새 폴더가 생김).
+#   item_llm이 중간에 멈추거나 미완료로 끝나면 같은 명령으로 다시 실행한다 (성공한 것은 건너뜀).
+#   설정이나 프롬프트를 바꾸려면 새 이름의 설정 파일을 만든다 (새 폴더가 생김).
 
 # 저자 book 데이터 -> 명세 형식 5개 파일 (data/book/raw/)
 python tools/convert_book.py ../SPiKE/spike/datasets/kg/amazon-book_kg data/book/raw
