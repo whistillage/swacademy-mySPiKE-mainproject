@@ -7,17 +7,21 @@
 The command line takes only paths and the stage; every other setting lives in the config file
 (design chapter 9). The output folder name is <prep version>_<config file name> (design 8.1).
 
-Implemented stages: item_raw.
+Implemented stages: item_raw, item_llm.
 
 Output (design chapter 8):
     profile/<version>_<method>/raw/item_raw_profiles.jsonl   {"item_idx", "item_id", "text"} per line
+    profile/<version>_<method>/llm/item_llm_log.jsonl        one line per LLM answer or failure, appended
+    profile/<version>_<method>/llm/item_llm_profiles.jsonl   {"item_idx", "item_id", "text"}, when all succeeded
     profile/<version>_<method>/meta.json                     prep hash, per-stage config / inputs / stats
     profile/<version>_<method>/profile.log                   progress lines
 
 A finished stage (its output file exists) is skipped after checking it still matches the prep,
-the config keys it used and its input files; the code never deletes anything (design chapter 10).
+the config keys it used, its input files (and its prompt); the code never deletes anything (design
+chapter 10). An unfinished LLM stage resumes from its log.
 
-Standard library only (Python 3.10+) for the raw-profile stages.
+Standard library only (Python 3.10+) for the raw-profile stages. The LLM stages need openai and a
+llama.cpp llama-server (OpenAI-compatible API).
 """
 
 import argparse
@@ -31,6 +35,7 @@ import random
 import re
 import subprocess
 import sys
+import time
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
@@ -154,11 +159,11 @@ PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
 PROMPT_KINDS = ("item", "aux", "user")   # design 7.1: {"item": ..., "aux": ..., "user": ...}
 
 
-def load_prompts(domain: str, prompts_dir: Path = PROMPTS_DIR) -> dict:
+def load_prompts(domain: str, prompts_dir: Path | None = None) -> dict:
     """Design 7.1: prompts/<domain>.json, picked by the domain folder name. There is no default prompt,
     so a missing file is a config error. Texts are used exactly as written (nothing is stripped).
     Raises ValueError with a message for the user."""
-    path = prompts_dir / f"{domain}.json"
+    path = (prompts_dir or PROMPTS_DIR) / f"{domain}.json"
     try:
         with open(path, encoding="utf-8-sig") as f:   # tolerate a BOM from Windows editors
             data = json.load(f)
@@ -679,18 +684,27 @@ def save_meta(run: "Run", meta: dict):
     write_atomic(run.out_dir / "meta.json", json.dumps(meta, ensure_ascii=False, indent=2) + "\n")
 
 
-def check_finished_stage(stage: str, record, config: dict, inputs: dict, output: Path):
+def stage_differences(record: dict, config: dict, inputs=None, prompt=None) -> list:
+    """What differs between a stage record and the current run: config keys of the stage, input hashes,
+    the prompt (LLM stages). inputs / prompt None: not compared."""
+    problems = []
+    for key in sorted(set(config) | set(record.get("config", {}))):
+        if record.get("config", {}).get(key) != config.get(key):
+            problems.append(f"설정 {key}: 기록 {record.get('config', {}).get(key)!r}, 지금 {config.get(key)!r}")
+    for name in sorted(set(inputs or {}) | (set(record.get("inputs", {})) if inputs is not None else set())):
+        if record.get("inputs", {}).get(name) != inputs.get(name):
+            problems.append(f"입력 파일 {name}의 해시가 다릅니다")
+    if prompt is not None and record.get("prompt") != prompt:
+        problems.append("프롬프트가 기록과 다릅니다")
+    return problems
+
+
+def check_finished_stage(stage: str, record, config: dict, inputs: dict, output: Path, prompt=None):
     """Design chapter 10: a finished stage is skipped only if it still matches what it was made from."""
     if not record or record.get("status") != "done":
         raise TrackingError(f"{output}이 있지만 meta.json에 {stage} 완료 기록이 없습니다 "
                             f"(실행이 중간에 끊긴 것으로 보입니다). 파일을 지우고 다시 실행하세요")
-    problems = []
-    for key in sorted(set(config) | set(record.get("config", {}))):
-        if record["config"].get(key) != config.get(key):
-            problems.append(f"설정 {key}: 기록 {record['config'].get(key)!r}, 지금 {config.get(key)!r}")
-    for name in sorted(set(inputs) | set(record.get("inputs", {}))):
-        if record["inputs"].get(name) != inputs.get(name):
-            problems.append(f"입력 파일 {name}의 해시가 다릅니다")
+    problems = stage_differences(record, config, inputs, prompt)
     if record.get("output") != file_hash(output):
         problems.append(f"출력 파일 {output.name}이 기록 이후 바뀌었습니다")
     if problems:
@@ -743,6 +757,249 @@ def run_item_raw(run: "Run"):
 STAGE_RUNNERS["item_raw"] = run_item_raw
 
 
+# ---------------------------------------------------------------- LLM stages: run, log, resume (design 6.6)
+
+LLM_STAGES = {"item_llm": "item"}                     # stage -> entity kind (aux_llm, user_llm later)
+WORD_LIMITS = {"item": 150, "aux": 150, "user": 100}  # design 7.1; the limits are written in the prompts
+FAILED_STATUSES = ("too_long", "content_failed", "transient_failed")
+PROGRESS_EVERY = 60.0                                 # seconds between progress lines
+FAILURES_SHOWN = 20                                   # failed entities listed at the end of a run
+
+
+class StageIncomplete(Exception):
+    """Some entities have no profile; the stage stays incomplete (exit code 4). A rerun retries them."""
+
+
+def text_hash(text: str) -> str:
+    return "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def openai_version() -> str:
+    import openai
+    return openai.__version__
+
+
+def latest_log_lines(path: Path, idx_key: str, raw_hashes: list) -> dict:
+    """Design 6.6: per entity, the latest log line made from its current raw profile. A success is never
+    replaced. Lines made from another raw profile (raw_sha256 differs) do not count, and neither does a
+    line cut off by a crash."""
+    latest = {}
+    if not path.exists():
+        return latest
+    with open(path, encoding="utf-8") as f:
+        for text in f:
+            try:
+                line = json.loads(text)
+            except json.JSONDecodeError:
+                continue
+            i = line.get(idx_key) if isinstance(line, dict) else None
+            if not isinstance(i, int) or not 0 <= i < len(raw_hashes) or line.get("raw_sha256") != raw_hashes[i]:
+                continue
+            if latest.get(i, {}).get("status") != "ok":
+                latest[i] = line
+    return latest
+
+
+def open_log(path: Path):
+    """Append mode. A line cut off by a crash is closed with a newline first, so new lines stay whole."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    cut = False
+    if path.exists() and path.stat().st_size > 0:
+        with open(path, "rb") as f:
+            f.seek(-1, os.SEEK_END)
+            cut = f.read(1) != b"\n"
+    f = open(path, "a", encoding="utf-8", newline="\n")
+    if cut:
+        f.write("\n")
+    return f
+
+
+def format_duration(seconds: float) -> str:
+    if seconds >= 3600:
+        return f"{int(seconds // 3600)}시간 {int(seconds % 3600 // 60)}분"
+    return f"{int(seconds // 60)}분" if seconds >= 60 else "1분 미만"
+
+
+def progress_line(done: int, total: int, failed: int, elapsed: float) -> str:
+    left = elapsed / done * (total - done) if done else 0.0
+    return f"진행: {done:,} / {total:,} ({done / total:.1%}), 실패 {failed:,}, 남은 시간 약 {format_duration(left)}"
+
+
+def llm_stats(latest: dict, n: int, kind: str) -> dict:
+    """Design 8.5 LLM statistics over the entities' current lines."""
+    lines = list(latest.values())
+    ok = [line for line in lines if line["status"] == "ok"]
+    counted = [line["prompt_tokens"] for line in lines if isinstance(line.get("prompt_tokens"), int)]
+    words = [len(line["text"].split()) for line in ok]
+    return {
+        "ok": len(ok),
+        "failed": {s: sum(line["status"] == s for line in lines) for s in FAILED_STATUSES},
+        "not_run": n - len(lines),
+        "transient_retries": sum(line["transient_retries"] for line in lines),
+        "content_retries": sum(max(line["attempt"] - 1, 0) for line in lines),
+        "over_word_limit": sum(w > WORD_LIMITS[kind] for w in words),
+        "prompt_tokens": percentiles(counted) if counted else None,
+        "completion_tokens": percentiles([line["completion_tokens"] for line in ok]) if ok else None,
+        "words": percentiles(words) if words else None,
+    }
+
+
+async def server_info(client, settings: Settings) -> dict:
+    """What the server runs, checked before any request: the model must be the config's model (llama-server
+    names it by --alias), and the context of one slot must hold context_length tokens. /props is
+    llama-server's; when it is missing nothing more is checked."""
+    try:
+        models = await guarded(client.get("/models", cast_to=object), "/v1/models")
+        try:
+            props = await guarded(client.get(f"{server_root(settings.base_url)}/props", cast_to=object), "/props")
+        except ServerError:
+            props = None
+    except TransientError as e:
+        raise ServerError(f"서버에 연결할 수 없습니다 ({settings.base_url}): {e}") from None
+    ids = [m.get("id") for m in models.get("data", []) if isinstance(m, dict)] if isinstance(models, dict) else []
+    if settings.model not in ids:
+        raise ServerError(f"서버의 모델 {ids}에 설정의 model '{settings.model}'이 없습니다 "
+                          f"(llama-server를 --alias {settings.model}로 띄우세요)")
+    props = props if isinstance(props, dict) else {}
+    generation = props.get("default_generation_settings")
+    info = {"models": ids, "model_path": props.get("model_path"), "total_slots": props.get("total_slots"),
+            "n_ctx": generation.get("n_ctx") if isinstance(generation, dict) else None}
+    if isinstance(info["n_ctx"], int) and info["n_ctx"] < settings.context_length:
+        raise ServerError(f"서버의 슬롯당 문맥 길이 {info['n_ctx']}가 설정의 context_length {settings.context_length}"
+                          f"보다 작습니다 (llama-server -c를 --parallel 수 × {settings.context_length} 이상으로)")
+    return info
+
+
+async def run_requests(client, settings: Settings, prompt: str, todo: list, idx_key: str, raw_hashes: list,
+                       latest: dict, log_path: Path, log, sleep):
+    """concurrency workers take entities one by one. Every outcome is appended to the log at once and
+    synced to disk, so whatever was received survives a stop or a crash (design 6.6). A ServerError in one
+    worker cancels the others and stops the stage."""
+    queue = list(reversed(todo))
+    done = failed = 0
+    started = last_report = time.monotonic()
+    with open_log(log_path) as f:
+        async def worker():
+            nonlocal done, failed, last_report
+            while queue:
+                row = queue.pop()
+                i = row[idx_key]
+                outcome = await generate(client, settings, prompt, row["text"], sleep)
+                line = {idx_key: i, "raw_sha256": raw_hashes[i], **outcome.as_dict(), "time": now()}
+                f.write(json.dumps(line, ensure_ascii=False) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+                latest[i] = line
+                done += 1
+                failed += outcome.status != "ok"
+                if time.monotonic() - last_report >= PROGRESS_EVERY and done < len(todo):
+                    last_report = time.monotonic()
+                    log(progress_line(done, len(todo), failed, last_report - started))
+
+        tasks = [asyncio.create_task(worker()) for _ in range(min(settings.concurrency, len(todo)))]
+        try:
+            await asyncio.gather(*tasks)
+        except BaseException:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+
+
+async def run_llm_stage(run: "Run", stage: str, http_client=None, sleep=asyncio.sleep):
+    """An LLM stage: <kind>_raw profiles -> llm/<kind>_llm_log.jsonl -> llm/<kind>_llm_profiles.jsonl."""
+    kind = LLM_STAGES[stage]
+    source, idx_key, id_key = f"{kind}_raw", f"{kind}_idx", f"{kind}_id"
+    raw_path = run.out_dir / "raw" / f"{kind}_raw_profiles.jsonl"
+    log_path = run.out_dir / "llm" / f"{kind}_llm_log.jsonl"
+    output = run.out_dir / "llm" / f"{kind}_llm_profiles.jsonl"
+    log = Log(run.out_dir / "profile.log", stage)
+    meta = open_meta(run)
+
+    previous = meta["stages"].get(source)
+    if not previous or previous.get("status") != "done" or not raw_path.exists():
+        raise TrackingError(f"{source} 단계가 끝나지 않았습니다. 먼저 --stage {source}를 실행하세요 (설계서 3장 완전성 규칙)")
+    raw_hash = file_hash(raw_path)
+    if previous.get("output") != raw_hash:
+        raise TrackingError(f"{raw_path}이 {source} 기록 이후 바뀌었습니다. 지우고 {source}부터 다시 만드세요")
+    config = {k: run.settings.as_dict()[k] for k in STAGE_CONFIG_KEYS[stage]}
+    prompt = load_prompts(run.domain_dir.name)[kind]
+    inputs = {f"raw/{raw_path.name}": raw_hash}
+    record = meta["stages"].get(stage)
+
+    if output.exists():
+        check_finished_stage(stage, record, config, inputs, output, prompt)
+        log(f"이미 완료되어 건너뜁니다: {output}")
+        return
+    if record:
+        problems = stage_differences(record, config, prompt=prompt)
+        if problems:
+            raise TrackingError(f"{stage}이 진행 중이지만 지금과 맞지 않습니다:\n  - " + "\n  - ".join(problems) +
+                                "\n진행 중인 로그는 기록된 설정과 프롬프트로 만든 것입니다. "
+                                "설정을 바꾸려면 새 이름의 설정 파일을 만드세요")
+    elif log_path.exists():
+        raise TrackingError(f"{log_path}가 있지만 meta.json에 {stage} 기록이 없습니다. 로그를 지우고 다시 실행하세요")
+
+    with open(raw_path, encoding="utf-8") as f:
+        rows = [json.loads(line) for line in f]
+    if [row[idx_key] for row in rows] != list(range(len(rows))):
+        raise TrackingError(f"{raw_path}의 {idx_key}가 0부터 차례대로가 아닙니다")
+    raw_hashes = [text_hash(row["text"]) for row in rows]
+    latest = latest_log_lines(log_path, idx_key, raw_hashes)
+    todo = [row for row in rows if latest.get(row[idx_key], {}).get("status") != "ok"]
+
+    if todo:
+        client = make_client(run.settings, http_client)
+        try:
+            server = await server_info(client, run.settings)
+            record = {"status": "incomplete", "started": record["started"] if record else now(), "finished": None,
+                      "config": config, "prompt": prompt, "inputs": inputs,
+                      "env": {**git_info(), "openai": openai_version(), "server": server}}
+            meta["stages"][stage] = record
+            save_meta(run, meta)
+            slots = server["total_slots"]
+            log(f"시작: {raw_path} -> {log_path}, 대상 {len(todo):,}개 (이미 성공 {len(rows) - len(todo):,}개), "
+                f"동시 요청 {run.settings.concurrency}" + (f" (서버 슬롯 {slots})" if slots is not None else ""))
+            await run_requests(client, run.settings, prompt, todo, idx_key, raw_hashes, latest, log_path, log, sleep)
+        finally:
+            await client.close()
+    else:
+        record = record or {}
+        record.update(config=config, prompt=prompt, inputs=inputs)
+        meta["stages"][stage] = record
+
+    stats = llm_stats(latest, len(rows), kind)
+    record["stats"] = stats
+    failures = [latest[i] for i in sorted(latest) if latest[i]["status"] != "ok"]
+    if failures or stats["not_run"]:
+        save_meta(run, meta)
+        counts = ", ".join(f"{s} {n:,}" for s, n in stats["failed"].items() if n)
+        log(f"미완료: 성공 {stats['ok']:,} / {len(rows):,}, 실패 {len(failures):,}개 ({counts or '-'})")
+        for line in failures[:FAILURES_SHOWN]:
+            i = line[idx_key]
+            log(f"  {idx_key} {i} ({rows[i][id_key]}): {line['status']} - {line['error']}")
+        if len(failures) > FAILURES_SHOWN:
+            log(f"  ... 외 {len(failures) - FAILURES_SHOWN:,}개 (전체는 {log_path})")
+        raise StageIncomplete(f"{stage}: 프로필이 없는 엔티티가 {len(rows) - stats['ok']:,}개 있습니다. "
+                              f"다시 실행하면 실패한 것만 다시 시도합니다")
+
+    write_atomic(output, "".join(
+        json.dumps({idx_key: i, id_key: rows[i][id_key], "text": latest[i]["text"]}, ensure_ascii=False) + "\n"
+        for i in range(len(rows))))
+    record.update(status="done", finished=now(), count=len(rows), output=file_hash(output))
+    save_meta(run, meta)
+    log(f"완료: {len(rows):,}개, 재시도 일시적 {stats['transient_retries']:,} / 내용 {stats['content_retries']:,}, "
+        f"단어 제한({WORD_LIMITS[kind]}) 초과 {stats['over_word_limit']:,}")
+
+
+def run_item_llm(run: "Run", http_client=None, sleep=asyncio.sleep):
+    """Stage item_llm: raw/item_raw_profiles.jsonl -> llm/item_llm_profiles.jsonl (design chapter 6)."""
+    asyncio.run(run_llm_stage(run, "item_llm", http_client, sleep))
+
+
+STAGE_RUNNERS["item_llm"] = run_item_llm
+
+
 # ---------------------------------------------------------------- run
 
 @dataclass(frozen=True)
@@ -777,6 +1034,12 @@ def check_run(run: Run):
         raise ValueError(f"prep 폴더가 없거나 meta.json이 없습니다: {run.prep_dir}")
     if run.stage not in STAGE_RUNNERS:
         raise ValueError(f"아직 구현되지 않은 단계입니다: {run.stage}")
+    if run.stage in LLM_STAGES:
+        try:
+            import openai  # noqa: F401
+        except ImportError:
+            raise ValueError("LLM 단계에는 openai 패키지가 필요합니다: pip install -r requirements.txt") from None
+        load_prompts(run.domain_dir.name)
 
 
 # ---------------------------------------------------------------- driver
@@ -792,7 +1055,9 @@ def parse_args(argv=None) -> argparse.Namespace:
 
 
 def main(argv=None) -> int:
-    """Exit codes: 0 success, 2 config error, 3 prep / output / tracking error."""
+    """Exit codes: 0 success, 2 config error, 3 prep / output / tracking error, 4 stage incomplete (some
+    entities failed; rerun to retry them), 5 server error (wrong server or model, refused request, prompt
+    token mismatch)."""
     a = parse_args(argv)
     try:
         run = Run(domain_dir=a.domain_dir, prep_version=a.prep, config_path=a.config, stage=a.stage,
@@ -809,6 +1074,12 @@ def main(argv=None) -> int:
     except TrackingError as e:
         print(f"추적 오류: {e}")
         return 3
+    except StageIncomplete as e:
+        print(f"미완료: {e}")
+        return 4
+    except ServerError as e:
+        print(f"서버 오류: {e}")
+        return 5
     return 0
 
 

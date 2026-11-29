@@ -196,7 +196,7 @@ def test_missing_prep(tmp_path, monkeypatch):
 
 
 def test_unimplemented_stage(tmp_path):
-    run = make_run(make_domain(tmp_path), tmp_path / "qwen3-4b.json", stage="item_llm")
+    run = make_run(make_domain(tmp_path), tmp_path / "qwen3-4b.json", stage="aux_raw")
     with pytest.raises(ValueError, match="아직 구현되지 않은 단계"):
         mp.check_run(run)
 

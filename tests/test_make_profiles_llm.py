@@ -11,6 +11,9 @@ openai = pytest.importorskip("openai")
 httpx2 = pytest.importorskip("httpx2")
 
 import make_profiles as mp
+import preprocess as pp
+from dataset_fixtures import write_raw
+from test_make_profiles import TOY_RAW
 
 ROOT = Path(__file__).resolve().parent.parent
 SETTINGS = mp.load_settings(ROOT / "configs" / "profile" / "qwen3-4b.json")
@@ -47,6 +50,11 @@ class FakeServer:
             return httpx2.Response(200, json={"tokens": list(range(len(body["content"].split())))})
         if path == "/v1/chat/completions":
             return (self.chat.pop(0) if self.chat else answer())(body, self)
+        if path == "/v1/models":
+            return httpx2.Response(200, json={"object": "list", "data": [{"id": "Qwen3-4B", "object": "model"}]})
+        if path == "/props":
+            return httpx2.Response(200, json={"default_generation_settings": {"n_ctx": 8192}, "total_slots": 4,
+                                              "model_path": "/models/Qwen3-4B-Q4_K_M.gguf"})
         return httpx2.Response(404, json={"error": {"message": "File Not Found"}})
 
     def chat_bodies(self) -> list:
@@ -311,3 +319,264 @@ def test_outcome_as_dict_keys():
     out, _ = gen(FakeServer())
     assert list(out.as_dict()) == ["status", "attempt", "temperature", "seed", "finish_reason", "prompt_tokens",
                                    "completion_tokens", "transient_retries", "text", "error"]
+
+
+# ---------------------------------------------------------------- stage helpers
+
+def test_latest_log_lines(tmp_path):
+    log = tmp_path / "log.jsonl"
+    rows = [
+        {"item_idx": 0, "raw_sha256": "h0", "status": "ok", "text": "first"},
+        {"item_idx": 0, "raw_sha256": "h0", "status": "content_failed"},     # a success is never replaced
+        {"item_idx": 1, "raw_sha256": "old", "status": "ok"},                # made from another raw profile
+        {"item_idx": 1, "raw_sha256": "h1", "status": "too_long"},
+        {"item_idx": 1, "raw_sha256": "h1", "status": "transient_failed"},   # the latest failure counts
+        {"item_idx": 9, "raw_sha256": "h1", "status": "ok"},                 # no such entity
+    ]
+    log.write_text("".join(json.dumps(r) + "\n" for r in rows) + '{"item_idx": 2, "raw_', encoding="utf-8")
+    latest = mp.latest_log_lines(log, "item_idx", ["h0", "h1", "h2"])
+    assert latest == {0: rows[0], 1: rows[4]}
+    assert mp.latest_log_lines(tmp_path / "none.jsonl", "item_idx", ["h0"]) == {}
+
+
+def test_open_log_closes_a_cut_line(tmp_path):
+    log = tmp_path / "llm" / "log.jsonl"
+    log.parent.mkdir()
+    log.write_text('{"a": 1}\n{"b": ', encoding="utf-8")
+    with mp.open_log(log) as f:
+        f.write('{"c": 3}\n')
+    assert log.read_text(encoding="utf-8").splitlines() == ['{"a": 1}', '{"b": ', '{"c": 3}']
+    with mp.open_log(tmp_path / "new" / "log.jsonl") as f:     # creates the folder and the file
+        f.write("x\n")
+
+
+@pytest.mark.parametrize("seconds, text", [(30, "1분 미만"), (150, "2분"), (3725, "1시간 2분")])
+def test_format_duration(seconds, text):
+    assert mp.format_duration(seconds) == text
+
+
+def test_progress_line():
+    assert mp.progress_line(100, 400, 2, 50.0) == "진행: 100 / 400 (25.0%), 실패 2, 남은 시간 약 2분"
+
+
+def test_llm_stats():
+    ok = {"status": "ok", "attempt": 2, "transient_retries": 1, "prompt_tokens": 100, "completion_tokens": 50,
+          "text": "word " * 151}
+    failed = {"status": "too_long", "attempt": 0, "transient_retries": 0, "prompt_tokens": 9000,
+              "completion_tokens": None, "text": None}
+    stats = mp.llm_stats({0: ok, 1: failed}, 3, "item")
+    assert stats["ok"] == 1 and stats["failed"] == {"too_long": 1, "content_failed": 0, "transient_failed": 0}
+    assert (stats["not_run"], stats["transient_retries"], stats["content_retries"], stats["over_word_limit"]) == (1, 1, 1, 1)
+    assert stats["prompt_tokens"]["max"] == 9000 and stats["words"]["median"] == 151
+
+
+# ---------------------------------------------------------------- the item_llm stage
+
+TOY_PROMPTS = {"item": "Summarize the item.", "aux": "Summarize the entity.", "user": "Summarize the user."}
+
+
+@dataclasses.dataclass
+class Stage:
+    """A toy domain (4 items) behind a fake llama-server. Replace `server` to change how it answers."""
+    domain: Path
+    config: Path
+    prompts: Path
+    server: FakeServer
+
+    @property
+    def out(self) -> Path:
+        return self.domain / "profile" / "v1_qwen3-4b"
+
+    def cli(self, stage="item_llm") -> int:
+        return mp.main([str(self.domain), "--prep", "v1", "--config", str(self.config), "--stage", stage])
+
+    def set_config(self, **changes):
+        self.config.write_text(json.dumps({**SETTINGS.as_dict(), **changes}), encoding="utf-8")
+
+    def meta(self) -> dict:
+        return json.loads((self.out / "meta.json").read_text(encoding="utf-8"))
+
+    def record(self) -> dict:
+        return self.meta()["stages"]["item_llm"]
+
+    def jsonl(self, name: str) -> list:
+        return [json.loads(line) for line in (self.out / name).read_text(encoding="utf-8").splitlines()]
+
+
+def make_stage(tmp_path, monkeypatch, run_item_raw=True) -> Stage:
+    domain = tmp_path / "toy"
+    write_raw(domain / "raw", TOY_RAW)
+    pp.preprocess(pp.Config(domain_dir=domain, version="v1", user_min_interactions=3))
+    prompts = tmp_path / "prompts"
+    prompts.mkdir()
+    (prompts / "toy.json").write_text(json.dumps(TOY_PROMPTS), encoding="utf-8")
+    monkeypatch.setattr(mp, "PROMPTS_DIR", prompts)
+    config = tmp_path / "configs" / "qwen3-4b.json"
+    config.parent.mkdir()
+    st = Stage(domain, config, prompts, FakeServer())
+    st.set_config()
+    real_make_client = mp.make_client
+    monkeypatch.setattr(mp, "make_client", lambda settings, http_client=None: real_make_client(
+        settings, httpx2.AsyncClient(transport=httpx2.MockTransport(lambda request: st.server(request)))))
+    if run_item_raw:
+        assert st.cli("item_raw") == 0
+    return st
+
+
+@pytest.fixture
+def stage(tmp_path, monkeypatch) -> Stage:
+    return make_stage(tmp_path, monkeypatch)
+
+
+def test_item_llm_writes_log_final_profiles_and_meta(stage):
+    assert stage.cli() == 0
+    raw = stage.jsonl("raw/item_raw_profiles.jsonl")
+    final = stage.jsonl("llm/item_llm_profiles.jsonl")
+    assert [(r["item_idx"], r["item_id"]) for r in final] == [(r["item_idx"], r["item_id"]) for r in raw]
+    assert list(final[0]) == ["item_idx", "item_id", "text"] and final[0]["text"] == "'Book A' is a short novel."
+
+    lines = stage.jsonl("llm/item_llm_log.jsonl")
+    assert sorted(line["item_idx"] for line in lines) == list(range(len(raw)))
+    assert all(line["status"] == "ok" and line["raw_sha256"] == mp.text_hash(raw[line["item_idx"]]["text"])
+               for line in lines)
+    assert list(lines[0]) == ["item_idx", "raw_sha256", "status", "attempt", "temperature", "seed", "finish_reason",
+                              "prompt_tokens", "completion_tokens", "transient_retries", "text", "error", "time"]
+    bodies = stage.server.chat_bodies()                          # one request per item: item prompt + raw profile
+    assert sorted(b["messages"][1]["content"] for b in bodies) == sorted(r["text"] for r in raw)
+    assert all(b["messages"] == mp.chat_messages("Summarize the item.", b["messages"][1]["content"]) for b in bodies)
+
+    rec = stage.record()
+    assert (rec["status"], rec["count"], rec["prompt"]) == ("done", len(raw), "Summarize the item.")
+    assert list(rec["config"]) == list(mp.STAGE_CONFIG_KEYS["item_llm"])
+    assert rec["inputs"] == {"raw/item_raw_profiles.jsonl": mp.file_hash(stage.out / "raw/item_raw_profiles.jsonl")}
+    assert rec["output"] == mp.file_hash(stage.out / "llm/item_llm_profiles.jsonl")
+    assert rec["env"]["server"] == {"models": ["Qwen3-4B"], "model_path": "/models/Qwen3-4B-Q4_K_M.gguf",
+                                    "total_slots": 4, "n_ctx": 8192}
+    assert rec["env"]["openai"] == openai.__version__ and "git_commit" in rec["env"]
+    assert rec["stats"]["ok"] == len(raw) and sum(rec["stats"]["failed"].values()) == 0
+    log = (stage.out / "profile.log").read_text(encoding="utf-8")
+    assert "[item_llm] 시작" in log and "(서버 슬롯 4)" in log and "[item_llm] 완료: 4개" in log
+
+
+def test_item_llm_needs_item_raw(tmp_path, monkeypatch, capsys):
+    st = make_stage(tmp_path, monkeypatch, run_item_raw=False)
+    assert st.cli() == 3
+    assert "item_raw 단계가 끝나지 않았습니다" in capsys.readouterr().out
+
+
+def test_item_llm_rerun_skips(stage, capsys):
+    assert stage.cli() == 0
+    sent = len(stage.server.chat_bodies())
+    assert stage.cli() == 0
+    assert "이미 완료되어 건너뜁니다" in capsys.readouterr().out and len(stage.server.chat_bodies()) == sent
+
+
+def test_item_llm_failures_leave_it_incomplete_and_a_rerun_retries_only_them(stage, capsys):
+    stage.set_config(concurrency=1, transient_retries=0)       # one by one, no waiting
+    stage.server = FakeServer(chat=[status(503), answer(), status(503), answer()])
+    assert stage.cli() == 4
+    out = capsys.readouterr().out
+    assert "미완료" in out and "transient_failed 2" in out and "item_idx 0 (I1): transient_failed" in out
+    assert not (stage.out / "llm/item_llm_profiles.jsonl").exists()
+    rec = stage.record()
+    assert rec["status"] == "incomplete" and rec["stats"]["ok"] == 2 and rec["stats"]["failed"]["transient_failed"] == 2
+
+    stage.server = FakeServer()
+    assert stage.cli() == 0
+    assert len(stage.server.chat_bodies()) == 2                # only the two failures are sent again
+    assert len(stage.jsonl("llm/item_llm_profiles.jsonl")) == 4 and len(stage.jsonl("llm/item_llm_log.jsonl")) == 6
+    assert stage.record()["status"] == "done"
+
+
+def test_item_llm_too_long_inputs_are_not_sent(stage, capsys):
+    stage.set_config(context_length=11, max_tokens=10)
+    assert stage.cli() == 4
+    assert stage.record()["stats"]["failed"]["too_long"] == 4 and stage.server.chat_bodies() == []
+    assert "too_long" in capsys.readouterr().out
+
+
+def test_item_llm_content_failures(stage):
+    stage.set_config(concurrency=1)
+    stage.server = FakeServer(chat=[answer("loop", finish="length")] * 12)
+    assert stage.cli() == 4
+    stats = stage.record()["stats"]
+    assert stats["failed"]["content_failed"] == 4 and stats["content_retries"] == 8
+
+
+def test_item_llm_token_mismatch_exit_5(stage, capsys):
+    stage.server = FakeServer(chat=[answer(token_offset=1)] * 4)
+    assert stage.cli() == 5
+    assert "서버 오류" in capsys.readouterr().out and stage.record()["status"] == "incomplete"
+    assert not (stage.out / "llm/item_llm_profiles.jsonl").exists()
+
+
+def test_item_llm_wrong_model_exit_5(stage, capsys):
+    stage.set_config(model="Other-8B")
+    assert stage.cli() == 5
+    assert "--alias Other-8B" in capsys.readouterr().out and stage.server.chat_bodies() == []
+
+
+def test_item_llm_server_context_too_small_exit_5(stage, capsys):
+    stage.server = FakeServer(**{"/props": lambda body: httpx2.Response(
+        200, json={"default_generation_settings": {"n_ctx": 4096}, "total_slots": 2})})
+    assert stage.cli() == 5
+    assert "슬롯당 문맥 길이 4096" in capsys.readouterr().out
+
+
+def test_item_llm_without_props_still_runs(stage):
+    stage.server = FakeServer(**{"/props": lambda body: httpx2.Response(404, json={})})
+    assert stage.cli() == 0
+    assert stage.record()["env"]["server"]["n_ctx"] is None
+
+
+def test_item_llm_server_down_exit_5(stage, capsys):
+    stage.server = FakeServer(**{"/v1/models": raise_(httpx2.ConnectError("refused"))})
+    assert stage.cli() == 5
+    assert "서버에 연결할 수 없습니다" in capsys.readouterr().out
+
+
+def test_item_llm_missing_prompts_exit_2(stage, capsys):
+    (stage.prompts / "toy.json").unlink()
+    assert stage.cli() == 2
+    assert "프롬프트 파일이 없습니다" in capsys.readouterr().out
+
+
+def test_item_llm_config_change_while_incomplete_stops(stage, capsys):
+    stage.set_config(concurrency=1, transient_retries=0)
+    stage.server = FakeServer(chat=[status(503)])
+    assert stage.cli() == 4
+    stage.set_config(concurrency=1, transient_retries=0, temperature=0.5)
+    capsys.readouterr()
+    assert stage.cli() == 3
+    out = capsys.readouterr().out
+    assert "진행 중이지만" in out and "설정 temperature: 기록 0.0, 지금 0.5" in out
+
+
+def test_item_llm_prompt_change_after_done_stops(stage, capsys):
+    assert stage.cli() == 0
+    (stage.prompts / "toy.json").write_text(json.dumps({**TOY_PROMPTS, "item": "Other."}), encoding="utf-8")
+    assert stage.cli() == 3
+    assert "프롬프트가 기록과 다릅니다" in capsys.readouterr().out
+
+
+def test_item_llm_raw_changed_after_item_raw_stops(stage, capsys):
+    raw = stage.out / "raw/item_raw_profiles.jsonl"
+    raw.write_text(raw.read_text(encoding="utf-8").replace("Some users say", "Users say"), encoding="utf-8")
+    assert stage.cli() == 3
+    assert "item_raw 기록 이후 바뀌었습니다" in capsys.readouterr().out
+
+
+def test_item_llm_final_file_without_done_record_stops(stage, capsys):
+    stage.set_config(concurrency=1, transient_retries=0)
+    stage.server = FakeServer(chat=[status(503)])
+    assert stage.cli() == 4
+    (stage.out / "llm/item_llm_profiles.jsonl").write_text("", encoding="utf-8")
+    assert stage.cli() == 3
+    assert "완료 기록이 없습니다" in capsys.readouterr().out
+
+
+def test_item_llm_log_without_record_stops(stage, capsys):
+    (stage.out / "llm").mkdir()
+    (stage.out / "llm/item_llm_log.jsonl").write_text("", encoding="utf-8")
+    assert stage.cli() == 3
+    assert "기록이 없습니다" in capsys.readouterr().out
