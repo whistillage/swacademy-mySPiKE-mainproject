@@ -648,6 +648,79 @@ def test_aux_raw_without_linked_items_is_prep_error():
         mp.build_aux_raw_profiles(p, ["P0"], 2020, 5)
 
 
+# ---------------------------------------------------------------- user raw profiles
+
+def test_user_pairs_are_train_pairs(toy_prep):
+    p = mp.load_prep(toy_prep)
+    assert mp.user_pairs(p) == [
+        {2: ["u1 on i3 first", "u1 on i3 second"]},    # U1-I3: two rows merged into one pair
+        {1: ["u2 on i2"]},
+        {2: ["u3 on i3"], 3: ["u3 on i4"]},
+    ]
+
+
+def test_build_user_raw_profiles(toy_prep):
+    p = mp.load_prep(toy_prep)
+    profiles = mp.build_user_raw_profiles(p, ["P1", "P2", "P3", "P4"], 2020, 5, "all")
+    assert [text for text, _ in profiles] == [
+        "User's interacted items are:\n- P3 User comments 'u1 on i3 first', 'u1 on i3 second'",
+        "User's interacted items are:\n- P2 User comments 'u2 on i2'",
+        "User's interacted items are:\n- P3 User comments 'u3 on i3'\n- P4 User comments 'u3 on i4'",
+    ]
+    assert [[text[s:e] for s, e in spans] for text, spans in profiles] == [
+        ["u1 on i3 first", "u1 on i3 second"], ["u2 on i2"], ["u3 on i3", "u3 on i4"]]
+
+
+def test_user_raw_items_sorted_by_item_id_and_picked_per_user():
+    p = small_prep([REL_AUTHOR], [f"Book {k}" for k in range(7)])
+    p.item_ids = ["I9", "I10", "I11", "I12", "I13", "I14", "I15"]   # item_id order: I10 ... I15, then I9
+    p.user_ids = ["U7"]
+    pairs, profiles = {i: [f"r{i}"] for i in range(7)}, [f"P{i}" for i in range(7)]
+
+    def picked(text):
+        return [line.split()[1] for line in text.splitlines()[1:]]
+
+    candidates = [1, 2, 3, 4, 5, 6, 0]
+    expected = mp.pick(candidates, 5, mp.entity_rng(2020, "user", "U7"))
+    text, spans = mp.user_raw_profile(p, 0, pairs, profiles, 2020, 5, "all")
+    assert picked(text) == [f"P{i}" for i in expected]
+    assert [text[s:e] for s, e in spans] == [f"r{i}" for i in expected]           # reviews follow their items
+    text, _ = mp.user_raw_profile(p, 0, pairs, profiles, 2020, 7, "all")
+    assert picked(text) == [f"P{i}" for i in candidates]                         # within the cap: item_id order
+
+
+def test_user_raw_pair_without_reviews_has_no_comments():
+    p = small_prep([REL_AUTHOR], ["W", "X"])
+    p.user_ids = ["U1"]
+    text, spans = mp.user_raw_profile(p, 0, {0: [], 1: ["ok"]}, ["P0", "P1"], 2020, 5, "all")
+    assert text == "User's interacted items are:\n- P0\n- P1 User comments 'ok'"
+    assert spans == [[len(text) - 3, len(text) - 1]]
+
+
+def test_user_raw_profile_and_reviews_used_as_they_are():
+    """Newlines in an item LLM profile and quotes in reviews are kept; the spans still point at the reviews."""
+    p = small_prep([REL_AUTHOR], ["W"])
+    p.user_ids = ["U1"]
+    reviews = ["it's 'great', really", "Meh"]
+    text, spans = mp.user_raw_profile(p, 0, {0: reviews}, ["First.\n*Theme*: x"], 2020, 5, "all")
+    assert text == "User's interacted items are:\n- First.\n*Theme*: x User comments 'it's 'great', really', 'Meh'"
+    assert [text[s:e] for s, e in spans] == reviews
+    assert all(text[s - 1] == "'" and text[e] == "'" for s, e in spans)
+
+
+def test_user_raw_without_train_items_is_prep_error():
+    p = small_prep([REL_AUTHOR], ["W"])
+    p.user_ids = ["U1", "U2"]
+    with pytest.raises(mp.PrepError, match="user U2"):
+        mp.user_raw_profile(p, 1, {}, ["P0"], 2020, 5, "all")
+
+
+def test_user_reviews_modes():
+    assert mp.user_reviews(("a", "b"), "all") == ["a", "b"]
+    with pytest.raises(ValueError, match="latest"):
+        mp.user_reviews(["a"], "latest")
+
+
 # ---------------------------------------------------------------- output and tracking
 
 def run_cli(domain: Path, config: Path, stage="item_raw") -> int:

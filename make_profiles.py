@@ -409,18 +409,23 @@ def item_raw_parts(prep: Prep, item: int, forward: list, reverse: list, seed: in
     return sentences, reviews
 
 
+def append_reviews(text: str, reviews: list, spans: list) -> str:
+    """text + `'<r1>', '<r2>'`. Reviews are used as they are: no cutting, quotes kept. Each review's
+    [start, end) inside its quotes is appended to spans (review_spans, for design 6.4 rule 3)."""
+    for k, review in enumerate(reviews):
+        text += (", " if k else "") + "'"
+        spans.append([len(text), len(text) + len(review)])
+        text += review + "'"
+    return text
+
+
 def assemble(sentences: list, reviews: list) -> tuple:
     """Design 5.1 layout: the sentences, then `Some users say: '<r1>', '<r2>'`, joined by one space.
-    Reviews are used as they are: no cutting, quotes kept. Also returns review_spans: [start, end) of each
-    review's text inside its quotes, so the LLM stage can trim reviews (design 6.4 rule 3)."""
+    Returns the text and its review_spans, so the LLM stage can trim reviews (design 6.4 rule 3)."""
     text = " ".join(sentences)
     spans = []
     if reviews:
-        text += (" " if text else "") + REVIEW_HEAD
-        for k, review in enumerate(reviews):
-            text += (", " if k else "") + "'"
-            spans.append([len(text), len(text) + len(review)])
-            text += review + "'"
+        text = append_reviews(text + (" " if text else "") + REVIEW_HEAD, reviews, spans)
     return text, spans
 
 
@@ -501,6 +506,58 @@ def build_aux_raw_profiles(prep: Prep, item_profiles: list, seed: int, item_cap:
     links, forward, reverse = aux_edges(prep)
     return [aux_raw_profile(prep, a, links[a], forward[a], reverse[a], item_profiles, seed, item_cap)
             for a in range(len(prep.aux_names))]
+
+
+# ---------------------------------------------------------------- user raw profiles
+
+USER_HEAD = "User's interacted items are:"   # design 5.4, the author's phrases (improvements 4.9)
+USER_COMMENTS = " User comments "
+
+
+def user_pairs(prep: Prep) -> list:
+    """Per user_idx: {item: [own review text, ...]} of the user's train pairs. prep.item_reviews holds every
+    train pair and only those (load_prep), so valid / test items never reach a user profile (design 5.4)."""
+    pairs = [{} for _ in prep.user_ids]
+    for item, entries in prep.item_reviews.items():
+        for user, texts in entries:
+            pairs[user][item] = texts
+    return pairs
+
+
+def user_reviews(texts: list, mode: str) -> list:
+    """Design 5.4 user_review_mode. all: every own review of the pair, in list order."""
+    if mode == "all":
+        return list(texts)
+    raise ValueError(f"user_review_mode {mode!r}는 구현되지 않았습니다")   # load_settings allows only USER_REVIEW_MODES
+
+
+def user_raw_profile(prep: Prep, user: int, pairs: dict, item_profiles: list, seed: int, item_cap: int,
+                     review_mode: str) -> tuple:
+    """Design 5.4: one user's raw profile and its review_spans.
+
+    - the head line, then one line per picked train item: "- " + the item's LLM profile (as it is) +
+      " User comments '<r1>', '<r2>'" with the user's own reviews of that pair; no reviews, no comments part
+    - items: the user's train items sorted by item_id; at most item_cap, picked with the user's own
+      generator (design 4.3). No item name and no user ID line (design 5.4)
+    pairs: {item: [own review text, ...]}."""
+    candidates = sorted(pairs, key=lambda item: prep.item_ids[item])
+    if not candidates:
+        # every user keeps train items after the 5-interaction filter and the split (preprocessing 5.3, 6)
+        raise PrepError(f"user {prep.user_ids[user]}: train 아이템이 없어 프로필을 만들 수 없습니다")
+    text, spans = USER_HEAD, []
+    for item in pick(candidates, item_cap, entity_rng(seed, "user", prep.user_ids[user])):
+        text += "\n- " + item_profiles[item]
+        reviews = user_reviews(pairs[item], review_mode)
+        if reviews:
+            text = append_reviews(text + USER_COMMENTS, reviews, spans)
+    return text, spans
+
+
+def build_user_raw_profiles(prep: Prep, item_profiles: list, seed: int, item_cap: int, review_mode: str) -> list:
+    """(text, review_spans) of every user, indexed by user_idx."""
+    pairs = user_pairs(prep)
+    return [user_raw_profile(prep, u, pairs[u], item_profiles, seed, item_cap, review_mode)
+            for u in range(len(prep.user_ids))]
 
 
 # ---------------------------------------------------------------- LLM server: client, token count, pre-check
