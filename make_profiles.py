@@ -25,6 +25,7 @@ import csv
 import hashlib
 import json
 import math
+import os
 import random
 import re
 import subprocess
@@ -396,6 +397,93 @@ def build_item_raw_profiles(prep: Prep, seed: int, review_cap: int) -> list:
             if prep.is_item(tail):
                 reverse[tail].append((head, rel))
     return [item_raw_profile(prep, i, forward[i], reverse[i], seed, review_cap) for i in range(prep.n_items)]
+
+
+# ---------------------------------------------------------------- LLM server: client, token count, pre-check
+
+# The LLM stages talk to llama.cpp's llama-server: chat through its OpenAI-compatible API (/v1), token
+# counting through its own endpoints beside /v1. One openai client does both. openai is imported inside
+# the functions so that the raw-profile stages keep running on the standard library alone.
+
+SERVER_TIMEOUT = 600.0   # seconds per request to the server
+
+
+class TransientError(Exception):
+    """Connection error, timeout or 5xx: worth retrying (design 6.5 ②)."""
+
+
+class ServerError(Exception):
+    """The server refused the request or answered in an unexpected shape: retrying will not help, so the
+    stage stops (wrong server, base_url, API key or context length)."""
+
+
+def server_root(base_url: str) -> str:
+    """llama-server's own endpoints (/apply-template, /tokenize) sit beside /v1, not under it."""
+    url = base_url.rstrip("/")
+    return url[:-3] if url.endswith("/v1") else url
+
+
+def read_api_key(settings: Settings) -> str:
+    """Design 6.6: the key comes only from the environment. A local server accepts any value."""
+    return os.environ.get(settings.api_key_env) or "no-key"
+
+
+def make_client(settings: Settings, http_client=None):
+    """One client per run. The SDK's own retries are off; design 6.5 retries are done by hand."""
+    import openai
+    return openai.AsyncOpenAI(api_key=read_api_key(settings), base_url=settings.base_url, max_retries=0,
+                              timeout=SERVER_TIMEOUT, http_client=http_client)
+
+
+async def guarded(request, what: str):
+    """Await one server request and sort its errors into TransientError / ServerError."""
+    import openai
+    try:
+        return await request
+    except openai.APIConnectionError as e:   # refused, reset, timeout (APITimeoutError is a subclass)
+        raise TransientError(f"{what}: {type(e).__name__}: {e}") from None
+    except openai.APIStatusError as e:
+        if e.status_code >= 500:
+            raise TransientError(f"{what}: HTTP {e.status_code}") from None
+        raise ServerError(f"{what}: HTTP {e.status_code} {e.message} "
+                          f"(llama.cpp 서버인지, base_url·API 키·문맥 길이 설정을 확인하세요)") from None
+
+
+def chat_messages(prompt: str, raw_profile: str) -> list:
+    """Design 6.2: the kind's prompt as the system message, the raw profile as the user message."""
+    return [{"role": "system", "content": prompt}, {"role": "user", "content": raw_profile}]
+
+
+def template_kwargs(settings: Settings) -> dict:
+    """chat_template_kwargs for llama-server. The token count and the chat request must use the same
+    ones, or the counted prompt is not the prompt that is sent."""
+    return {"enable_thinking": settings.enable_thinking}
+
+
+def answer_field(answer, key: str, typ, what: str):
+    value = answer.get(key) if isinstance(answer, dict) else None
+    if not isinstance(value, typ):
+        raise ServerError(f"{what} 응답에 {key}가 없습니다: {str(answer)[:200]}")
+    return value
+
+
+async def count_prompt_tokens(client, settings: Settings, messages: list) -> int:
+    """Design 6.4 rule 1: input tokens as the server will see them, chat template included. The server
+    renders its own template (/apply-template) and tokenizes the result (/tokenize, with the special
+    tokens the chat endpoint adds), so no local tokenizer is needed."""
+    root = server_root(settings.base_url)
+    body = {"messages": messages, "chat_template_kwargs": template_kwargs(settings)}
+    rendered = await guarded(client.post(f"{root}/apply-template", cast_to=object, body=body), "/apply-template")
+    prompt = answer_field(rendered, "prompt", str, "/apply-template")
+    body = {"content": prompt, "add_special": True, "parse_special": True}
+    tokenized = await guarded(client.post(f"{root}/tokenize", cast_to=object, body=body), "/tokenize")
+    return len(answer_field(tokenized, "tokens", list, "/tokenize"))
+
+
+def too_long(prompt_tokens: int, settings: Settings) -> bool:
+    """Design 6.4 rule 1: input + max_tokens must fit in the context. An input that does not fit is not
+    sent. Trimming its reviews (rule 3) is not implemented yet (improvements 4.8)."""
+    return prompt_tokens + settings.max_tokens > settings.context_length
 
 
 # ---------------------------------------------------------------- output and tracking
