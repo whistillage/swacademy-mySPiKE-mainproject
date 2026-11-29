@@ -198,7 +198,7 @@ def test_missing_prep(tmp_path, monkeypatch):
 
 
 def test_unimplemented_stage(tmp_path):
-    run = make_run(make_domain(tmp_path), tmp_path / "qwen3-4b.json", stage="aux_raw")
+    run = make_run(make_domain(tmp_path), tmp_path / "qwen3-4b.json", stage="embed")
     with pytest.raises(ValueError, match="아직 구현되지 않은 단계"):
         mp.check_run(run)
 
@@ -770,6 +770,121 @@ def test_other_config_name_gets_its_own_folder(toy_run):
     assert run_cli(domain, config) == 0 and run_cli(domain, other) == 0
     assert read_meta(domain / "profile" / "v1_qwen3-4b-cap3")["stages"]["item_raw"]["config"]["item_review_cap"] == 3
     assert read_meta(out)["stages"]["item_raw"]["config"]["item_review_cap"] == 5
+
+
+# ---------------------------------------------------------------- aux_raw stage
+
+ITEM_LLM_TEXTS = ["Book one is a story.", "Book two follows it.", "Book three.", "Book four."]
+
+
+def fake_item_llm(out: Path, texts=ITEM_LLM_TEXTS):
+    """A finished item_llm without a server: its final file and its done record."""
+    path = out / "llm" / "item_llm_profiles.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps({"item_idx": i, "item_id": f"I{i + 1}", "text": t}) + "\n"
+                            for i, t in enumerate(texts)), encoding="utf-8")
+    meta = read_meta(out)
+    meta["stages"]["item_llm"] = {"status": "done", "output": mp.file_hash(path)}
+    (out / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+
+
+@pytest.fixture
+def aux_run(toy_run):
+    """toy_run with item_raw done and a finished item_llm."""
+    domain, config, out = toy_run
+    assert run_cli(domain, config) == 0
+    fake_item_llm(out)
+    return toy_run
+
+
+def aux_rows(out: Path) -> list:
+    return [json.loads(l) for l in (out / "raw" / "aux_raw_profiles.jsonl").read_text(encoding="utf-8").splitlines()]
+
+
+def test_aux_raw_cli_writes_profiles_and_meta(aux_run, capsys):
+    domain, config, out = aux_run
+    assert run_cli(domain, config, "aux_raw") == 0
+    expected = mp.build_aux_raw_profiles(mp.load_prep(domain / "prep" / "v1"), ITEM_LLM_TEXTS, 2020, 5)
+    assert aux_rows(out) == [{"aux_idx": a, "aux_id": f"A{a + 1}", "text": t} for a, t in enumerate(expected)]
+
+    rec = read_meta(out)["stages"]["aux_raw"]
+    assert rec["status"] == "done" and rec["count"] == 2 and rec["started"] and rec["finished"]
+    assert rec["config"] == {"seed": 2020, "aux_item_cap": 5}
+    assert sorted(rec["inputs"]) == sorted([f"prep/v1/{n}" for n in mp.AUX_RAW_INPUTS] + ["llm/item_llm_profiles.jsonl"])
+    assert rec["inputs"]["llm/item_llm_profiles.jsonl"] == mp.file_hash(out / "llm" / "item_llm_profiles.jsonl")
+    assert rec["output"] == mp.file_hash(out / "raw" / "aux_raw_profiles.jsonl")
+    assert set(rec["env"]) == {"git_commit", "git_dirty"}
+    assert rec["stats"] == {"items_per_aux": {"median": 2, "p90": 2, "p99": 2, "max": 2}, "aux_sampled": 0,
+                            "items_used": 4, "aux_aux_sentences": 0,
+                            "words": mp.percentiles([len(t.split()) for t in expected])}
+
+    log = (out / "profile.log").read_text(encoding="utf-8")
+    assert "[aux_raw] 시작" in log and "[aux_raw] 완료: 2개" in log
+    assert not list(out.rglob("*.tmp"))
+    assert "완료: 2개" in capsys.readouterr().out
+
+
+def test_aux_raw_cap_samples_items(aux_run):
+    domain, config, out = aux_run
+    write_config(config, {**GOOD, "aux_item_cap": 1})
+    assert run_cli(domain, config, "aux_raw") == 0
+    stats = read_meta(out)["stages"]["aux_raw"]["stats"]
+    assert stats["aux_sampled"] == 2 and stats["items_used"] == 2
+    assert all(row["text"].count("\n- ") == 1 for row in aux_rows(out))
+
+
+def test_aux_raw_needs_finished_item_llm(toy_run, capsys):
+    domain, config, out = toy_run
+    assert run_cli(domain, config) == 0
+    assert run_cli(domain, config, "aux_raw") == 3
+    assert "item_llm 단계가 끝나지 않았습니다" in capsys.readouterr().out
+    assert not (out / "raw" / "aux_raw_profiles.jsonl").exists()
+
+
+def test_aux_raw_changed_item_llm_output_stops(aux_run, capsys):
+    domain, config, out = aux_run
+    edit(out / "llm" / "item_llm_profiles.jsonl", lambda s: s.replace("Book one", "Book 1"))
+    assert run_cli(domain, config, "aux_raw") == 3
+    assert "item_llm 기록 이후 바뀌었습니다" in capsys.readouterr().out
+
+
+def test_aux_raw_item_llm_not_matching_prep_stops(toy_run, capsys):
+    domain, config, out = toy_run
+    assert run_cli(domain, config) == 0
+    fake_item_llm(out, ITEM_LLM_TEXTS[:3])
+    assert run_cli(domain, config, "aux_raw") == 3
+    assert "아이템 4개와 맞지 않습니다" in capsys.readouterr().out
+
+
+def test_aux_raw_rerun_skips_and_checks_its_keys(aux_run, capsys):
+    domain, config, out = aux_run
+    assert run_cli(domain, config, "aux_raw") == 0
+    before = (out / "raw" / "aux_raw_profiles.jsonl").read_bytes(), read_meta(out)
+    write_config(config, {**GOOD, "item_review_cap": 3, "model": "Other-8B"})     # keys of other stages
+    capsys.readouterr()
+    assert run_cli(domain, config, "aux_raw") == 0
+    assert "이미 완료되어 건너뜁니다" in capsys.readouterr().out
+    assert ((out / "raw" / "aux_raw_profiles.jsonl").read_bytes(), read_meta(out)) == before
+    write_config(config, {**GOOD, "aux_item_cap": 3})
+    assert run_cli(domain, config, "aux_raw") == 3
+    assert "설정 aux_item_cap: 기록 5, 지금 3" in capsys.readouterr().out
+
+
+def test_aux_raw_input_change_stops(aux_run, capsys):
+    domain, config, out = aux_run
+    assert run_cli(domain, config, "aux_raw") == 0
+    edit(domain / "prep" / "v1" / "kg.csv", lambda s: s + "\n")
+    assert run_cli(domain, config, "aux_raw") == 3
+    assert "입력 파일 prep/v1/kg.csv의 해시가 다릅니다" in capsys.readouterr().out
+
+
+def test_aux_raw_deleted_output_is_rebuilt_identically(aux_run):
+    domain, config, out = aux_run
+    assert run_cli(domain, config, "aux_raw") == 0
+    first = (out / "raw" / "aux_raw_profiles.jsonl").read_bytes()
+    (out / "raw" / "aux_raw_profiles.jsonl").unlink()
+    assert run_cli(domain, config, "aux_raw") == 0
+    assert (out / "raw" / "aux_raw_profiles.jsonl").read_bytes() == first
 
 
 def test_git_info_without_git(monkeypatch):

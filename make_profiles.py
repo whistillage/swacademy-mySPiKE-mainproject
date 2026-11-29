@@ -7,10 +7,11 @@
 The command line takes only paths and the stage; every other setting lives in the config file
 (design chapter 9). The output folder name is <prep version>_<config file name> (design 8.1).
 
-Implemented stages: item_raw, item_llm.
+Implemented stages: item_raw, item_llm, aux_raw.
 
 Output (design chapter 8):
     profile/<version>_<method>/raw/item_raw_profiles.jsonl   {"item_idx", "item_id", "text", "review_spans"} per line
+    profile/<version>_<method>/raw/aux_raw_profiles.jsonl    {"aux_idx", "aux_id", "text"} per line
     profile/<version>_<method>/llm/item_llm_log.jsonl        one line per LLM answer or failure, appended
     profile/<version>_<method>/llm/item_llm_profiles.jsonl   {"item_idx", "item_id", "text"}, when all succeeded
     profile/<version>_<method>/meta.json                     prep hash, per-stage config / inputs / stats
@@ -775,6 +776,9 @@ STAGE_CONFIG_KEYS = {
 ITEM_RAW_INPUTS = ("item_list.csv", "aux_list.csv", "user_list.csv", "relation_list.csv", "kg.csv",
                    "train.txt", "interactions.jsonl")
 ITEM_RAW_FILE = Path("raw") / "item_raw_profiles.jsonl"
+AUX_RAW_INPUTS = ("item_list.csv", "aux_list.csv", "relation_list.csv", "kg.csv")   # plus the item LLM profiles
+AUX_RAW_FILE = Path("raw") / "aux_raw_profiles.jsonl"
+ITEM_LLM_FILE = Path("llm") / "item_llm_profiles.jsonl"
 
 
 def file_hash(path: Path) -> str:
@@ -924,6 +928,83 @@ def run_item_raw(run: "Run"):
 
 
 STAGE_RUNNERS["item_raw"] = run_item_raw
+
+
+def finished_source(meta: dict, source: str, path: Path) -> str:
+    """Design 3 (completeness rule): the stage this one reads must be done, its output still the recorded
+    one. Returns the output's hash."""
+    record = meta["stages"].get(source)
+    if not record or record.get("status") != "done" or not path.exists():
+        raise TrackingError(f"{source} 단계가 끝나지 않았습니다. 먼저 --stage {source}를 실행하세요 (설계서 3장 완전성 규칙)")
+    digest = file_hash(path)
+    if record.get("output") != digest:
+        raise TrackingError(f"{path}이 {source} 기록 이후 바뀌었습니다. 지우고 {source}부터 다시 만드세요")
+    return digest
+
+
+def read_item_llm_profiles(path: Path, prep: Prep) -> list:
+    """Item LLM profile texts by item_idx. The file must hold exactly the prep's items, in order."""
+    with open(path, encoding="utf-8") as f:
+        rows = [json.loads(line) for line in f]
+    if [row.get("item_idx") for row in rows] != list(range(prep.n_items)) or \
+            [row.get("item_id") for row in rows] != prep.item_ids:
+        raise TrackingError(f"{path}의 아이템이 prep의 아이템 {prep.n_items:,}개와 맞지 않습니다")
+    return [row["text"] for row in rows]
+
+
+def aux_raw_stats(links: list, forward: list, reverse: list, texts: list, item_cap: int) -> dict:
+    """Design 8.5: how many items each aux links to (before the cap), how many were sampled, sentences."""
+    sizes = [len(items) for items in links]
+    return {
+        "items_per_aux": percentiles(sizes),
+        "aux_sampled": sum(n > item_cap for n in sizes),
+        "items_used": sum(min(n, item_cap) for n in sizes),
+        # forward sentences: one per relation; reverse: one per triple (design 4.1)
+        "aux_aux_sentences": sum(len({rel for rel, _ in f}) + len(r) for f, r in zip(forward, reverse)),
+        "words": percentiles([len(t.split()) for t in texts]),
+    }
+
+
+def run_aux_raw(run: "Run"):
+    """Stage aux_raw: prep + llm/item_llm_profiles.jsonl -> raw/aux_raw_profiles.jsonl (design 5.2, 5.3)."""
+    stage, output = "aux_raw", run.out_dir / AUX_RAW_FILE
+    log = Log(run.out_dir / "profile.log", stage)
+    meta = open_meta(run)
+    item_llm = run.out_dir / ITEM_LLM_FILE
+    item_llm_hash = finished_source(meta, "item_llm", item_llm)
+    config = {k: run.settings.as_dict()[k] for k in STAGE_CONFIG_KEYS[stage]}
+    inputs = {f"prep/{run.prep_version}/{name}": file_hash(run.prep_dir / name) for name in AUX_RAW_INPUTS}
+    inputs[ITEM_LLM_FILE.as_posix()] = item_llm_hash
+
+    if output.exists():
+        check_finished_stage(stage, meta["stages"].get(stage), config, inputs, output)
+        log(f"이미 완료되어 건너뜁니다: {output}")
+        return
+
+    record = {"status": "incomplete", "started": now(), "finished": None, "config": config, "inputs": inputs,
+              "env": git_info()}
+    meta["stages"][stage] = record
+    save_meta(run, meta)
+    log(f"시작: {run.prep_dir} + {item_llm} -> {output}")
+
+    prep = load_prep(run.prep_dir)
+    item_profiles = read_item_llm_profiles(item_llm, prep)
+    links, forward, reverse = aux_edges(prep)
+    cap = run.settings.aux_item_cap
+    texts = [aux_raw_profile(prep, a, links[a], forward[a], reverse[a], item_profiles, run.settings.seed, cap)
+             for a in range(len(prep.aux_names))]
+    write_atomic(output, "".join(
+        json.dumps({"aux_idx": a, "aux_id": prep.aux_ids[a], "text": t}, ensure_ascii=False) + "\n"
+        for a, t in enumerate(texts)))
+
+    stats = aux_raw_stats(links, forward, reverse, texts, cap)
+    record.update(status="done", finished=now(), count=len(texts), output=file_hash(output), stats=stats)
+    save_meta(run, meta)
+    log(f"완료: {len(texts):,}개, 연결 아이템이 {cap}개를 넘어 무작위로 고른 aux {stats['aux_sampled']:,}개, "
+        f"단어 수 중앙값 {stats['words']['median']:,} / 최대 {stats['words']['max']:,}")
+
+
+STAGE_RUNNERS["aux_raw"] = run_aux_raw
 
 
 # ---------------------------------------------------------------- LLM stages: run, log, resume (design 6.6)
@@ -1086,13 +1167,8 @@ async def run_llm_stage(run: "Run", stage: str, http_client=None, sleep=asyncio.
     log = Log(run.out_dir / "profile.log", stage)
     meta = open_meta(run)
 
-    previous = meta["stages"].get(source)
-    if not previous or previous.get("status") != "done" or not raw_path.exists():
-        raise TrackingError(f"{source} 단계가 끝나지 않았습니다. 먼저 --stage {source}를 실행하세요 (설계서 3장 완전성 규칙)")
-    raw_hash = file_hash(raw_path)
-    if previous.get("output") != raw_hash:
-        raise TrackingError(f"{raw_path}이 {source} 기록 이후 바뀌었습니다. 지우고 {source}부터 다시 만드세요")
-    config = {k: run.settings.as_dict()[k] for k in STAGE_CONFIG_KEYS[stage]}
+    raw_hash = finished_source(meta, source, raw_path)
+    config ={k: run.settings.as_dict()[k] for k in STAGE_CONFIG_KEYS[stage]}
     prompt = load_prompts(run.domain_dir.name)[kind]
     inputs = {f"raw/{raw_path.name}": raw_hash}
     record = meta["stages"].get(stage)
