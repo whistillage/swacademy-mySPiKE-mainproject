@@ -867,7 +867,7 @@ def fake_item_llm(out: Path, texts=ITEM_LLM_TEXTS):
 
 
 @pytest.fixture
-def aux_run(toy_run):
+def item_llm_done(toy_run):
     """toy_run with item_raw done and a finished item_llm."""
     domain, config, out = toy_run
     assert run_cli(domain, config) == 0
@@ -879,8 +879,8 @@ def aux_rows(out: Path) -> list:
     return [json.loads(l) for l in (out / "raw" / "aux_raw_profiles.jsonl").read_text(encoding="utf-8").splitlines()]
 
 
-def test_aux_raw_cli_writes_profiles_and_meta(aux_run, capsys):
-    domain, config, out = aux_run
+def test_aux_raw_cli_writes_profiles_and_meta(item_llm_done, capsys):
+    domain, config, out = item_llm_done
     assert run_cli(domain, config, "aux_raw") == 0
     expected = mp.build_aux_raw_profiles(mp.load_prep(domain / "prep" / "v1"), ITEM_LLM_TEXTS, 2020, 5)
     assert aux_rows(out) == [{"aux_idx": a, "aux_id": f"A{a + 1}", "text": t} for a, t in enumerate(expected)]
@@ -902,8 +902,8 @@ def test_aux_raw_cli_writes_profiles_and_meta(aux_run, capsys):
     assert "완료: 2개" in capsys.readouterr().out
 
 
-def test_aux_raw_cap_samples_items(aux_run):
-    domain, config, out = aux_run
+def test_aux_raw_cap_samples_items(item_llm_done):
+    domain, config, out = item_llm_done
     write_config(config, {**GOOD, "aux_item_cap": 1})
     assert run_cli(domain, config, "aux_raw") == 0
     stats = read_meta(out)["stages"]["aux_raw"]["stats"]
@@ -919,8 +919,8 @@ def test_aux_raw_needs_finished_item_llm(toy_run, capsys):
     assert not (out / "raw" / "aux_raw_profiles.jsonl").exists()
 
 
-def test_aux_raw_changed_item_llm_output_stops(aux_run, capsys):
-    domain, config, out = aux_run
+def test_aux_raw_changed_item_llm_output_stops(item_llm_done, capsys):
+    domain, config, out = item_llm_done
     edit(out / "llm" / "item_llm_profiles.jsonl", lambda s: s.replace("Book one", "Book 1"))
     assert run_cli(domain, config, "aux_raw") == 3
     assert "item_llm 기록 이후 바뀌었습니다" in capsys.readouterr().out
@@ -934,8 +934,8 @@ def test_aux_raw_item_llm_not_matching_prep_stops(toy_run, capsys):
     assert "아이템 4개와 맞지 않습니다" in capsys.readouterr().out
 
 
-def test_aux_raw_rerun_skips_and_checks_its_keys(aux_run, capsys):
-    domain, config, out = aux_run
+def test_aux_raw_rerun_skips_and_checks_its_keys(item_llm_done, capsys):
+    domain, config, out = item_llm_done
     assert run_cli(domain, config, "aux_raw") == 0
     before = (out / "raw" / "aux_raw_profiles.jsonl").read_bytes(), read_meta(out)
     write_config(config, {**GOOD, "item_review_cap": 3, "model": "Other-8B", "user_item_cap": 3})   # other stages
@@ -948,21 +948,112 @@ def test_aux_raw_rerun_skips_and_checks_its_keys(aux_run, capsys):
     assert "설정 aux_item_cap: 기록 5, 지금 3" in capsys.readouterr().out
 
 
-def test_aux_raw_input_change_stops(aux_run, capsys):
-    domain, config, out = aux_run
+def test_aux_raw_input_change_stops(item_llm_done, capsys):
+    domain, config, out = item_llm_done
     assert run_cli(domain, config, "aux_raw") == 0
     edit(domain / "prep" / "v1" / "kg.csv", lambda s: s + "\n")
     assert run_cli(domain, config, "aux_raw") == 3
     assert "입력 파일 prep/v1/kg.csv의 해시가 다릅니다" in capsys.readouterr().out
 
 
-def test_aux_raw_deleted_output_is_rebuilt_identically(aux_run):
-    domain, config, out = aux_run
+def test_aux_raw_deleted_output_is_rebuilt_identically(item_llm_done):
+    domain, config, out = item_llm_done
     assert run_cli(domain, config, "aux_raw") == 0
     first = (out / "raw" / "aux_raw_profiles.jsonl").read_bytes()
     (out / "raw" / "aux_raw_profiles.jsonl").unlink()
     assert run_cli(domain, config, "aux_raw") == 0
     assert (out / "raw" / "aux_raw_profiles.jsonl").read_bytes() == first
+
+
+# ---------------------------------------------------------------- user_raw stage
+
+def user_rows(out: Path) -> list:
+    return [json.loads(l) for l in (out / "raw" / "user_raw_profiles.jsonl").read_text(encoding="utf-8").splitlines()]
+
+
+def test_user_raw_cli_writes_profiles_and_meta(item_llm_done, capsys):
+    domain, config, out = item_llm_done
+    assert run_cli(domain, config, "user_raw") == 0
+    expected = mp.build_user_raw_profiles(mp.load_prep(domain / "prep" / "v1"), ITEM_LLM_TEXTS, 2020, 5, "all")
+    assert user_rows(out) == [{"user_idx": u, "user_id": f"U{u + 1}", "text": t, "review_spans": s}
+                              for u, (t, s) in enumerate(expected)]
+
+    rec = read_meta(out)["stages"]["user_raw"]
+    assert rec["status"] == "done" and rec["count"] == 3 and rec["started"] and rec["finished"]
+    assert rec["config"] == {"seed": 2020, "user_item_cap": 5, "user_review_mode": "all"}
+    assert sorted(rec["inputs"]) == sorted([f"prep/v1/{n}" for n in mp.USER_RAW_INPUTS] + ["llm/item_llm_profiles.jsonl"])
+    assert rec["output"] == mp.file_hash(out / "raw" / "user_raw_profiles.jsonl")
+    assert set(rec["env"]) == {"git_commit", "git_dirty"}
+    assert rec["stats"] == {"items_per_user": {"median": 1, "p90": 2, "p99": 2, "max": 2}, "users_sampled": 0,
+                            "items_used": 4, "reviews_used": 5,          # U1-I3 has two merged reviews
+                            "words": mp.percentiles([len(t.split()) for t, _ in expected])}
+
+    log = (out / "profile.log").read_text(encoding="utf-8")
+    assert "[user_raw] 시작" in log and "[user_raw] 완료: 3개" in log
+    assert not list(out.rglob("*.tmp"))
+    assert "완료: 3개" in capsys.readouterr().out
+
+
+def test_user_raw_cap_samples_items(item_llm_done):
+    domain, config, out = item_llm_done
+    write_config(config, {**GOOD, "user_item_cap": 1})
+    assert run_cli(domain, config, "user_raw") == 0
+    stats = read_meta(out)["stages"]["user_raw"]["stats"]
+    assert stats["users_sampled"] == 1 and stats["items_used"] == 3 and stats["reviews_used"] == 4
+    assert all(row["text"].count("\n- ") == 1 for row in user_rows(out))
+
+
+def test_user_raw_needs_finished_item_llm(toy_run, capsys):
+    domain, config, out = toy_run
+    assert run_cli(domain, config) == 0
+    assert run_cli(domain, config, "user_raw") == 3
+    assert "item_llm 단계가 끝나지 않았습니다" in capsys.readouterr().out
+
+
+def test_user_raw_changed_item_llm_output_stops(item_llm_done, capsys):
+    domain, config, out = item_llm_done
+    edit(out / "llm" / "item_llm_profiles.jsonl", lambda s: s.replace("Book one", "Book 1"))
+    assert run_cli(domain, config, "user_raw") == 3
+    assert "item_llm 기록 이후 바뀌었습니다" in capsys.readouterr().out
+
+
+def test_user_raw_rerun_skips_and_checks_its_keys(item_llm_done, capsys):
+    domain, config, out = item_llm_done
+    assert run_cli(domain, config, "user_raw") == 0
+    before = (out / "raw" / "user_raw_profiles.jsonl").read_bytes(), read_meta(out)
+    write_config(config, {**GOOD, "item_review_cap": 3, "aux_item_cap": 2, "model": "Other-8B"})   # other stages
+    capsys.readouterr()
+    assert run_cli(domain, config, "user_raw") == 0
+    assert "이미 완료되어 건너뜁니다" in capsys.readouterr().out
+    assert ((out / "raw" / "user_raw_profiles.jsonl").read_bytes(), read_meta(out)) == before
+    write_config(config, {**GOOD, "user_item_cap": 3})
+    assert run_cli(domain, config, "user_raw") == 3
+    assert "설정 user_item_cap: 기록 5, 지금 3" in capsys.readouterr().out
+
+
+def test_user_raw_input_change_stops(item_llm_done, capsys):
+    domain, config, out = item_llm_done
+    assert run_cli(domain, config, "user_raw") == 0
+    edit(domain / "prep" / "v1" / "interactions.jsonl", lambda s: s + "\n")
+    assert run_cli(domain, config, "user_raw") == 3
+    assert "입력 파일 prep/v1/interactions.jsonl의 해시가 다릅니다" in capsys.readouterr().out
+
+
+def test_user_raw_deleted_output_is_rebuilt_identically(item_llm_done):
+    domain, config, out = item_llm_done
+    assert run_cli(domain, config, "user_raw") == 0
+    first = (out / "raw" / "user_raw_profiles.jsonl").read_bytes()
+    (out / "raw" / "user_raw_profiles.jsonl").unlink()
+    assert run_cli(domain, config, "user_raw") == 0
+    assert (out / "raw" / "user_raw_profiles.jsonl").read_bytes() == first
+
+
+def test_aux_raw_and_user_raw_keep_each_others_records(item_llm_done):
+    """Run one after the other in the same folder, each stage adds its own record and keeps the others."""
+    domain, config, out = item_llm_done
+    assert run_cli(domain, config, "user_raw") == 0 and run_cli(domain, config, "aux_raw") == 0
+    assert {s: r["status"] for s, r in read_meta(out)["stages"].items()} == {
+        "item_raw": "done", "item_llm": "done", "user_raw": "done", "aux_raw": "done"}
 
 
 def test_git_info_without_git(monkeypatch):

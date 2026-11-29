@@ -7,11 +7,12 @@
 The command line takes only paths and the stage; every other setting lives in the config file
 (design chapter 9). The output folder name is <prep version>_<config file name> (design 8.1).
 
-Implemented stages: item_raw, item_llm, aux_raw, aux_llm.
+Implemented stages: item_raw, item_llm, aux_raw, aux_llm, user_raw.
 
 Output (design chapter 8), <kind> = item | aux:
     profile/<version>_<method>/raw/item_raw_profiles.jsonl   {"item_idx", "item_id", "text", "review_spans"} per line
     profile/<version>_<method>/raw/aux_raw_profiles.jsonl    {"aux_idx", "aux_id", "text"} per line
+    profile/<version>_<method>/raw/user_raw_profiles.jsonl   {"user_idx", "user_id", "text", "review_spans"} per line
     profile/<version>_<method>/llm/<kind>_llm_log.jsonl      one line per LLM answer or failure, appended
     profile/<version>_<method>/llm/<kind>_llm_profiles.jsonl {"<kind>_idx", "<kind>_id", "text"}, when all succeeded
     profile/<version>_<method>/meta.json                     prep hash, per-stage config / inputs / stats
@@ -850,6 +851,8 @@ ITEM_RAW_INPUTS = ("item_list.csv", "aux_list.csv", "user_list.csv", "relation_l
 ITEM_RAW_FILE = Path("raw") / "item_raw_profiles.jsonl"
 AUX_RAW_INPUTS = ("item_list.csv", "aux_list.csv", "relation_list.csv", "kg.csv")   # plus the item LLM profiles
 AUX_RAW_FILE = Path("raw") / "aux_raw_profiles.jsonl"
+USER_RAW_INPUTS = ("item_list.csv", "user_list.csv", "train.txt", "interactions.jsonl")   # plus the item LLM profiles
+USER_RAW_FILE = Path("raw") / "user_raw_profiles.jsonl"
 ITEM_LLM_FILE = Path("llm") / "item_llm_profiles.jsonl"
 
 
@@ -1037,15 +1040,17 @@ def aux_raw_stats(links: list, forward: list, reverse: list, texts: list, item_c
     }
 
 
-def run_aux_raw(run: "Run"):
-    """Stage aux_raw: prep + llm/item_llm_profiles.jsonl -> raw/aux_raw_profiles.jsonl (design 5.2, 5.3)."""
-    stage, output = "aux_raw", run.out_dir / AUX_RAW_FILE
+def run_raw_from_item_llm(run: "Run", stage: str, output_file: Path, prep_inputs: tuple, build):
+    """aux_raw / user_raw: prep + llm/item_llm_profiles.jsonl -> one raw profile file, recorded in meta.json.
+    item_llm must be done (design 3, completeness rule). build(prep, item_profiles) returns the file's
+    lines (dicts), the stats and the finish message."""
+    output = run.out_dir / output_file
     log = Log(run.out_dir / "profile.log", stage)
     meta = open_meta(run)
     item_llm = run.out_dir / ITEM_LLM_FILE
     item_llm_hash = finished_source(meta, "item_llm", item_llm)
     config = {k: run.settings.as_dict()[k] for k in STAGE_CONFIG_KEYS[stage]}
-    inputs = {f"prep/{run.prep_version}/{name}": file_hash(run.prep_dir / name) for name in AUX_RAW_INPUTS}
+    inputs = {f"prep/{run.prep_version}/{name}": file_hash(run.prep_dir / name) for name in prep_inputs}
     inputs[ITEM_LLM_FILE.as_posix()] = item_llm_hash
 
     if output.exists():
@@ -1060,23 +1065,58 @@ def run_aux_raw(run: "Run"):
     log(f"시작: {run.prep_dir} + {item_llm} -> {output}")
 
     prep = load_prep(run.prep_dir)
-    item_profiles = read_item_llm_profiles(item_llm, prep)
-    links, forward, reverse = aux_edges(prep)
-    cap = run.settings.aux_item_cap
-    texts = [aux_raw_profile(prep, a, links[a], forward[a], reverse[a], item_profiles, run.settings.seed, cap)
-             for a in range(len(prep.aux_names))]
-    write_atomic(output, "".join(
-        json.dumps({"aux_idx": a, "aux_id": prep.aux_ids[a], "text": t}, ensure_ascii=False) + "\n"
-        for a, t in enumerate(texts)))
-
-    stats = aux_raw_stats(links, forward, reverse, texts, cap)
-    record.update(status="done", finished=now(), count=len(texts), output=file_hash(output), stats=stats)
+    rows, stats, message = build(prep, read_item_llm_profiles(item_llm, prep))
+    write_atomic(output, "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows))
+    record.update(status="done", finished=now(), count=len(rows), output=file_hash(output), stats=stats)
     save_meta(run, meta)
-    log(f"완료: {len(texts):,}개, 연결 아이템이 {cap}개를 넘어 무작위로 고른 aux {stats['aux_sampled']:,}개, "
-        f"단어 수 중앙값 {stats['words']['median']:,} / 최대 {stats['words']['max']:,}")
+    log(message)
+
+
+def run_aux_raw(run: "Run"):
+    """Stage aux_raw: prep + llm/item_llm_profiles.jsonl -> raw/aux_raw_profiles.jsonl (design 5.2, 5.3)."""
+    def build(prep: Prep, item_profiles: list):
+        links, forward, reverse = aux_edges(prep)
+        cap = run.settings.aux_item_cap
+        texts = [aux_raw_profile(prep, a, links[a], forward[a], reverse[a], item_profiles, run.settings.seed, cap)
+                 for a in range(len(prep.aux_names))]
+        stats = aux_raw_stats(links, forward, reverse, texts, cap)
+        rows = [{"aux_idx": a, "aux_id": prep.aux_ids[a], "text": t} for a, t in enumerate(texts)]
+        return rows, stats, (f"완료: {len(texts):,}개, 연결 아이템이 {cap}개를 넘어 무작위로 고른 aux "
+                             f"{stats['aux_sampled']:,}개, 단어 수 중앙값 {stats['words']['median']:,} / "
+                             f"최대 {stats['words']['max']:,}")
+    run_raw_from_item_llm(run, "aux_raw", AUX_RAW_FILE, AUX_RAW_INPUTS, build)
+
+
+def user_raw_stats(pairs: list, profiles: list, item_cap: int) -> dict:
+    """Design 8.5: how many train items each user has (before the cap), how many were sampled, reviews used."""
+    sizes = [len(p) for p in pairs]
+    return {
+        "items_per_user": percentiles(sizes),
+        "users_sampled": sum(n > item_cap for n in sizes),
+        "items_used": sum(min(n, item_cap) for n in sizes),
+        "reviews_used": sum(len(spans) for _, spans in profiles),
+        "words": percentiles([len(text.split()) for text, _ in profiles]),
+    }
+
+
+def run_user_raw(run: "Run"):
+    """Stage user_raw: prep + llm/item_llm_profiles.jsonl -> raw/user_raw_profiles.jsonl (design 5.4)."""
+    def build(prep: Prep, item_profiles: list):
+        pairs = user_pairs(prep)
+        s = run.settings
+        profiles = [user_raw_profile(prep, u, pairs[u], item_profiles, s.seed, s.user_item_cap, s.user_review_mode)
+                    for u in range(len(prep.user_ids))]
+        stats = user_raw_stats(pairs, profiles, s.user_item_cap)
+        rows = [{"user_idx": u, "user_id": prep.user_ids[u], "text": text, "review_spans": spans}
+                for u, (text, spans) in enumerate(profiles)]
+        return rows, stats, (f"완료: {len(rows):,}개, train 아이템이 {s.user_item_cap}개를 넘어 무작위로 고른 사용자 "
+                             f"{stats['users_sampled']:,}명, 단어 수 중앙값 {stats['words']['median']:,} / "
+                             f"최대 {stats['words']['max']:,}")
+    run_raw_from_item_llm(run, "user_raw", USER_RAW_FILE, USER_RAW_INPUTS, build)
 
 
 STAGE_RUNNERS["aux_raw"] = run_aux_raw
+STAGE_RUNNERS["user_raw"] = run_user_raw
 
 
 # ---------------------------------------------------------------- LLM stages: run, log, resume (design 6.6)
