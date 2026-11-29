@@ -1,4 +1,16 @@
 {
   "seed": 2020,
-  "item_review_cap": 5
+  "item_review_cap": 5,
+  "model": "Qwen3-4B",
+  "base_url": "http://localhost:8080/v1",
+  "api_key_env": "LLAMA_API_KEY",
+  "context_length": 8192,
+  "enable_thinking": false,
+  "temperature": 0.0,
+  "top_p": 0.001,
+  "max_tokens": 512,
+  "concurrency": 4,
+  "transient_retries": 5,
+  "content_retries": 2,
+  "retry_temperature": 0.7
 }

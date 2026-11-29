@@ -12,7 +12,10 @@ import preprocess as pp
 from dataset_fixtures import write_raw
 
 ROOT = Path(__file__).resolve().parent.parent
-GOOD = {"seed": 2020, "item_review_cap": 5}
+GOOD = {"seed": 2020, "item_review_cap": 5, "model": "Qwen3-4B", "base_url": "http://localhost:8080/v1",
+        "api_key_env": "LLAMA_API_KEY", "context_length": 8192, "enable_thinking": False, "temperature": 0.0,
+        "top_p": 0.001, "max_tokens": 512, "concurrency": 4, "transient_retries": 5, "content_retries": 2,
+        "retry_temperature": 0.7}
 
 
 def write_config(path: Path, data) -> Path:
@@ -32,7 +35,7 @@ def make_domain(tmp_path: Path, prep="v1") -> Path:
 
 def test_repo_config_loads():
     s = mp.load_settings(ROOT / "configs" / "profile" / "qwen3-4b.json")
-    assert s == mp.Settings(seed=2020, item_review_cap=5)
+    assert s == mp.Settings(**GOOD)
 
 
 def test_settings_as_dict_keeps_key_order():
@@ -46,6 +49,21 @@ def test_settings_as_dict_keeps_key_order():
     ({**GOOD, "seed": 2020.0}, "int"),
     ({**GOOD, "item_review_cap": True}, "int"),
     ({**GOOD, "item_review_cap": -1}, "0 이상"),
+    ({**GOOD, "temperature": "0"}, "float"),
+    ({**GOOD, "top_p": True}, "float"),
+    ({**GOOD, "enable_thinking": 0}, "bool"),
+    ({**GOOD, "enable_thinking": "false"}, "bool"),
+    ({**GOOD, "model": 4}, "str"),
+    ({**GOOD, "temperature": -0.1}, "0 이상"),
+    ({**GOOD, "transient_retries": -1}, "0 이상"),
+    ({**GOOD, "concurrency": 0}, "1 이상"),
+    ({**GOOD, "max_tokens": 0}, "1 이상"),
+    ({**GOOD, "top_p": 0}, "0보다 크고 1 이하"),
+    ({**GOOD, "top_p": 1.5}, "0보다 크고 1 이하"),
+    ({**GOOD, "max_tokens": 8192}, "context_length"),
+    ({**GOOD, "model": " "}, "비어 있습니다"),
+    ({**GOOD, "base_url": "localhost:8080/v1"}, "http://"),
+    ({**GOOD, "api_key_env": "my-key"}, "환경변수 이름"),
     ([1, 2], "JSON 객체"),
     ("{not json", "올바른 JSON"),
 ])
@@ -63,6 +81,16 @@ def test_missing_config_file(tmp_path):
 def test_zero_review_cap_allowed(tmp_path):
     path = write_config(tmp_path / "c.json", {**GOOD, "item_review_cap": 0})
     assert mp.load_settings(path).item_review_cap == 0
+
+
+def test_float_keys_take_integers(tmp_path):
+    s = mp.load_settings(write_config(tmp_path / "c.json", {**GOOD, "temperature": 0, "top_p": 1}))
+    assert (s.temperature, s.top_p) == (0.0, 1.0) and isinstance(s.temperature, float)
+
+
+def test_stage_config_keys_are_config_keys():
+    for stage, keys in mp.STAGE_CONFIG_KEYS.items():
+        assert stage in mp.STAGES and set(keys) <= set(mp.CONFIG_KEYS)
 
 
 # ---------------------------------------------------------------- prompts
@@ -570,6 +598,17 @@ def test_item_raw_config_change_stops(toy_run, capsys):
     write_config(config, {**GOOD, "item_review_cap": 3})
     assert run_cli(domain, config) == 3
     assert "설정 item_review_cap: 기록 5, 지금 3" in capsys.readouterr().out
+
+
+def test_item_raw_ignores_keys_of_other_stages(toy_run, capsys):
+    """Design 10: only the keys a stage uses are compared, so LLM settings do not touch item_raw."""
+    domain, config, out = toy_run
+    assert run_cli(domain, config) == 0
+    write_config(config, {**GOOD, "model": "Other-8B", "temperature": 0.5, "base_url": "http://other:9/v1"})
+    capsys.readouterr()
+    assert run_cli(domain, config) == 0
+    assert "이미 완료되어 건너뜁니다" in capsys.readouterr().out
+    assert read_meta(out)["stages"]["item_raw"]["config"] == {"seed": 2020, "item_review_cap": 5}
 
 
 def test_item_raw_prep_change_stops(toy_run, capsys):

@@ -1,3 +1,5 @@
 # validate_dataset.py, preprocess.py and tools/ use only the Python standard library (3.10+).
+# make_profiles.py: the raw-profile stages use only the standard library; the LLM stages need openai.
+openai>=1.0
 # Test dependency:
 pytest>=8

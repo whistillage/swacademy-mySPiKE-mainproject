@@ -47,11 +47,27 @@ STAGE_RUNNERS = {}
 # Design chapter 9. Every key is required; unknown keys are an error (a typo must not fall back
 # silently to some default). Keys are added here as the stages that use them are implemented.
 CONFIG_KEYS = {
-    "seed": int,               # random selection seed (design 4.3)
-    "item_review_cap": int,    # max reviews in an item raw profile (design 5.1)
+    "seed": int,                 # random selection seed (design 4.3), also the LLM seed (6.3)
+    "item_review_cap": int,      # max reviews in an item raw profile (design 5.1)
+    # LLM stages (design chapter 6), served by llama.cpp's llama-server (OpenAI-compatible API)
+    "model": str,                # model name in requests and meta.json
+    "base_url": str,             # e.g. http://localhost:8080/v1
+    "api_key_env": str,          # name of the environment variable holding the API key, never the key
+    "context_length": int,       # tokens per request, input + output; the server's context per slot
+    "enable_thinking": bool,     # Qwen3 thinking mode; off (design 6.3)
+    "temperature": float,        # design 6.3
+    "top_p": float,
+    "max_tokens": int,           # output cap; an answer that hits it is a failure (design 6.5)
+    "concurrency": int,          # requests in flight; the server's parallel slots (design 6.6)
+    "transient_retries": int,    # connection errors, timeouts, 5xx (design 6.5 ②)
+    "content_retries": int,      # empty or cut-off answers (design 6.5 ③)
+    "retry_temperature": float,  # temperature of content retries
 }
+AT_LEAST_0 = ("item_review_cap", "temperature", "transient_retries", "content_retries", "retry_temperature")
+AT_LEAST_1 = ("context_length", "max_tokens", "concurrency")
 
 METHOD_NAME = re.compile(r"[a-z0-9-]+")   # design 8.1: '_' separates prep version and method
+ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
 @dataclass(frozen=True)
@@ -59,9 +75,33 @@ class Settings:
     """Contents of configs/profile/<method>.json."""
     seed: int
     item_review_cap: int
+    model: str
+    base_url: str
+    api_key_env: str
+    context_length: int
+    enable_thinking: bool
+    temperature: float
+    top_p: float
+    max_tokens: int
+    concurrency: int
+    transient_retries: int
+    content_retries: int
+    retry_temperature: float
 
     def as_dict(self) -> dict:
         return {k: getattr(self, k) for k in CONFIG_KEYS}
+
+
+def type_ok(value, typ) -> bool:
+    """JSON value types. true / false is not a number (bool is an int subclass in Python), and a float
+    key also takes an integer such as 0."""
+    if typ is bool:
+        return isinstance(value, bool)
+    if isinstance(value, bool):
+        return False
+    if typ is float:
+        return isinstance(value, (int, float))
+    return isinstance(value, typ)
 
 
 def load_settings(path: Path) -> Settings:
@@ -83,13 +123,26 @@ def load_settings(path: Path) -> Settings:
     if missing:
         raise ValueError(f"설정 파일에 빠진 키가 있습니다: {', '.join(missing)}")
     for key, typ in CONFIG_KEYS.items():
-        value = data[key]
-        # bool is a subclass of int in Python; true/false is not a valid number here
-        if not isinstance(value, typ) or isinstance(value, bool):
-            raise ValueError(f"설정 키 {key}의 값은 {typ.__name__}이어야 합니다: {value!r}")
+        if not type_ok(data[key], typ):
+            raise ValueError(f"설정 키 {key}의 값은 {typ.__name__}이어야 합니다: {data[key]!r}")
+    data = {k: float(v) if CONFIG_KEYS[k] is float else v for k, v in data.items()}
 
-    if data["item_review_cap"] < 0:
-        raise ValueError(f"item_review_cap은 0 이상이어야 합니다: {data['item_review_cap']}")
+    for low, keys in ((0, AT_LEAST_0), (1, AT_LEAST_1)):
+        for key in keys:
+            if data[key] < low:
+                raise ValueError(f"설정 키 {key}의 값은 {low} 이상이어야 합니다: {data[key]}")
+    if not 0 < data["top_p"] <= 1:
+        raise ValueError(f"설정 키 top_p의 값은 0보다 크고 1 이하여야 합니다: {data['top_p']}")
+    if data["max_tokens"] >= data["context_length"]:
+        raise ValueError(f"max_tokens({data['max_tokens']})는 context_length({data['context_length']})보다 "
+                         f"작아야 합니다")
+    for key in ("model", "base_url", "api_key_env"):
+        if not data[key].strip():
+            raise ValueError(f"설정 키 {key}의 값이 비어 있습니다")
+    if not data["base_url"].startswith(("http://", "https://")):
+        raise ValueError(f"base_url은 http:// 또는 https://로 시작해야 합니다: {data['base_url']}")
+    if not ENV_NAME.fullmatch(data["api_key_env"]):
+        raise ValueError(f"api_key_env는 환경변수 이름이어야 합니다 (영문, 숫자, '_'): {data['api_key_env']}")
     return Settings(**data)
 
 
@@ -355,6 +408,10 @@ class TrackingError(Exception):
 # keys for later stages to the config file does not invalidate finished stages.
 STAGE_CONFIG_KEYS = {
     "item_raw": ("seed", "item_review_cap"),
+    # Keys that change what the model writes. base_url, api_key_env, concurrency and transient_retries
+    # only change how the server is reached, so moving the server or tuning them keeps the stage valid.
+    "item_llm": ("seed", "model", "context_length", "enable_thinking", "temperature", "top_p", "max_tokens",
+                 "content_retries", "retry_temperature"),
 }
 
 ITEM_RAW_INPUTS = ("item_list.csv", "aux_list.csv", "user_list.csv", "relation_list.csv", "kg.csv",
