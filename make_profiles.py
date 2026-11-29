@@ -93,6 +93,39 @@ def load_settings(path: Path) -> Settings:
     return Settings(**data)
 
 
+# ---------------------------------------------------------------- prompts
+
+PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
+PROMPT_KINDS = ("item", "aux", "user")   # design 7.1: {"item": ..., "aux": ..., "user": ...}
+
+
+def load_prompts(domain: str, prompts_dir: Path = PROMPTS_DIR) -> dict:
+    """Design 7.1: prompts/<domain>.json, picked by the domain folder name. There is no default prompt,
+    so a missing file is a config error. Texts are used exactly as written (nothing is stripped).
+    Raises ValueError with a message for the user."""
+    path = prompts_dir / f"{domain}.json"
+    try:
+        with open(path, encoding="utf-8-sig") as f:   # tolerate a BOM from Windows editors
+            data = json.load(f)
+    except FileNotFoundError:
+        raise ValueError(f"프롬프트 파일이 없습니다: {path} (prompts/_sample.json을 보고 작성하세요)") from None
+    except json.JSONDecodeError as e:
+        raise ValueError(f"프롬프트 파일이 올바른 JSON이 아닙니다: {path} ({e})") from None
+    if not isinstance(data, dict):
+        raise ValueError(f"프롬프트 파일은 JSON 객체여야 합니다: {path}")
+
+    unknown = sorted(set(data) - set(PROMPT_KINDS))
+    missing = [k for k in PROMPT_KINDS if k not in data]
+    if unknown:
+        raise ValueError(f"프롬프트 파일에 알 수 없는 키가 있습니다: {', '.join(unknown)} ({path})")
+    if missing:
+        raise ValueError(f"프롬프트 파일에 빠진 키가 있습니다: {', '.join(missing)} ({path})")
+    for kind in PROMPT_KINDS:
+        if not isinstance(data[kind], str) or not data[kind].strip():
+            raise ValueError(f"프롬프트 {kind}는 비어 있지 않은 문자열이어야 합니다 ({path})")
+    return {k: data[k] for k in PROMPT_KINDS}
+
+
 # ---------------------------------------------------------------- prep input
 
 class PrepError(Exception):

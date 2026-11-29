@@ -1,3 +1,4 @@
+import ast
 import json
 import os
 import subprocess
@@ -62,6 +63,79 @@ def test_missing_config_file(tmp_path):
 def test_zero_review_cap_allowed(tmp_path):
     path = write_config(tmp_path / "c.json", {**GOOD, "item_review_cap": 0})
     assert mp.load_settings(path).item_review_cap == 0
+
+
+# ---------------------------------------------------------------- prompts
+
+AUTHOR_RUN_LLM = Path(__file__).resolve().parents[2] / "SPiKE/spike/run_llm.py"
+GOOD_PROMPTS = {"item": "I", "aux": "A", "user": "U"}
+
+
+def author_book_prompts(path: Path) -> dict:
+    """The authors' book prompts from run_llm.py: `if data_type == <kind>: if data_name == "book":
+    system_input = \"\"\"...\"\"\"`. The authors call the aux prompt "entity"."""
+    def eq_const(test, name):
+        if (isinstance(test, ast.Compare) and isinstance(test.left, ast.Name) and test.left.id == name
+                and isinstance(test.ops[0], ast.Eq) and isinstance(test.comparators[0], ast.Constant)):
+            return test.comparators[0].value
+        return None
+
+    found = {}
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        if isinstance(node, ast.If) and (kind := eq_const(node.test, "data_type")):
+            inner = node.body[0]
+            if isinstance(inner, ast.If) and eq_const(inner.test, "data_name") == "book":
+                found[{"entity": "aux"}.get(kind, kind)] = inner.body[0].value.value
+    return found
+
+
+def test_repo_book_prompts_load():
+    p = mp.load_prompts("book")
+    assert list(p) == ["item", "aux", "user"]
+    assert "150 words" in p["item"] and "150 words" in p["aux"] and "100 words" in p["user"]
+
+
+def test_book_prompts_are_the_authors_text_as_is():
+    """Design 7.2: the authors' book prompts as they are, including the curly apostrophes and the
+    space at the end of aux line 2."""
+    p = mp.load_prompts("book")
+    assert p["aux"].split("\n")[1].endswith("associated with it. ")
+    assert "book’s core theme" in p["item"]
+
+
+@pytest.mark.skipif(not AUTHOR_RUN_LLM.exists(), reason="author SPiKE repository not available")
+def test_book_prompts_match_author_run_llm():
+    assert mp.load_prompts("book") == author_book_prompts(AUTHOR_RUN_LLM)
+
+
+def test_sample_prompts_have_placeholders():
+    s = mp.load_prompts("_sample")
+    assert all("<DOMAIN" in text for text in s.values())
+
+
+@pytest.mark.parametrize("data, message", [
+    ({**GOOD_PROMPTS, "entity": "E"}, "알 수 없는 키"),
+    ({"item": "I", "aux": "A"}, "빠진 키"),
+    ({**GOOD_PROMPTS, "user": 3}, "비어 있지 않은 문자열"),
+    ({**GOOD_PROMPTS, "aux": "  \n"}, "비어 있지 않은 문자열"),
+    (["I", "A", "U"], "JSON 객체"),
+    ("{not json", "올바른 JSON"),
+])
+def test_bad_prompts(tmp_path, data, message):
+    write_config(tmp_path / "toy.json", data)
+    with pytest.raises(ValueError, match=message):
+        mp.load_prompts("toy", tmp_path)
+
+
+def test_missing_prompts_file(tmp_path):
+    with pytest.raises(ValueError, match="프롬프트 파일이 없습니다"):
+        mp.load_prompts("toy", tmp_path)
+
+
+def test_prompts_used_verbatim_and_bom_allowed(tmp_path):
+    texts = {"item": " item\n", "aux": "aux ", "user": "user"}
+    (tmp_path / "toy.json").write_text(json.dumps(texts), encoding="utf-8-sig")
+    assert mp.load_prompts("toy", tmp_path) == texts
 
 
 # ---------------------------------------------------------------- run paths and checks
