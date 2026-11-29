@@ -564,7 +564,7 @@ def test_item_llm_ignores_keys_of_other_stages(stage, capsys):
     """Keys of later stages (aux_item_cap) and keys that only change how the server is reached do not
     invalidate a finished item_llm."""
     assert stage.cli() == 0
-    stage.set_config(aux_item_cap=3, concurrency=2, transient_retries=1)
+    stage.set_config(aux_item_cap=3, user_item_cap=3, concurrency=2, transient_retries=1)
     capsys.readouterr()
     assert stage.cli() == 0
     assert "이미 완료되어 건너뜁니다" in capsys.readouterr().out

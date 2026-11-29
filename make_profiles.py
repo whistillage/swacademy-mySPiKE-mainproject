@@ -58,6 +58,8 @@ CONFIG_KEYS = {
     "seed": int,                 # random selection seed (design 4.3), also the LLM seed (6.3)
     "item_review_cap": int,      # max reviews in an item raw profile (design 5.1)
     "aux_item_cap": int,         # max linked items in an aux raw profile (design 5.2)
+    "user_item_cap": int,        # max train items in a user raw profile (design 5.4)
+    "user_review_mode": str,     # which own reviews of a pair a user raw profile takes (design 5.4)
     # LLM stages (design chapter 6), served by llama.cpp's llama-server (OpenAI-compatible API)
     "model": str,                # model name in requests and meta.json
     "base_url": str,             # e.g. http://localhost:8080/v1
@@ -73,7 +75,11 @@ CONFIG_KEYS = {
     "retry_temperature": float,  # temperature of content retries
 }
 AT_LEAST_0 = ("item_review_cap", "temperature", "transient_retries", "content_retries", "retry_temperature")
-AT_LEAST_1 = ("aux_item_cap", "context_length", "max_tokens", "concurrency")   # an aux profile needs an item
+AT_LEAST_1 = ("aux_item_cap", "user_item_cap",          # an aux / user profile needs an item
+              "context_length", "max_tokens", "concurrency")
+# all: every own review of the pair, in list order. Only value for now; other modes such as the latest
+# review would be added here, so the key itself never has to be added later (improvements 4.11).
+USER_REVIEW_MODES = ("all",)
 
 METHOD_NAME = re.compile(r"[a-z0-9-]+")   # design 8.1: '_' separates prep version and method
 ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -85,6 +91,8 @@ class Settings:
     seed: int
     item_review_cap: int
     aux_item_cap: int
+    user_item_cap: int
+    user_review_mode: str
     model: str
     base_url: str
     api_key_env: str
@@ -141,6 +149,9 @@ def load_settings(path: Path) -> Settings:
         for key in keys:
             if data[key] < low:
                 raise ValueError(f"설정 키 {key}의 값은 {low} 이상이어야 합니다: {data[key]}")
+    if data["user_review_mode"] not in USER_REVIEW_MODES:
+        raise ValueError(f"설정 키 user_review_mode의 값은 {', '.join(USER_REVIEW_MODES)} 중 하나여야 합니다: "
+                         f"{data['user_review_mode']!r}")
     if not 0 < data["top_p"] <= 1:
         raise ValueError(f"설정 키 top_p의 값은 0보다 크고 1 이하여야 합니다: {data['top_p']}")
     if data["max_tokens"] >= data["context_length"]:
@@ -774,6 +785,7 @@ STAGE_CONFIG_KEYS = {
     "item_llm": LLM_CONFIG_KEYS,
     "aux_raw": ("seed", "aux_item_cap"),
     "aux_llm": LLM_CONFIG_KEYS,
+    "user_raw": ("seed", "user_item_cap", "user_review_mode"),
 }
 
 ITEM_RAW_INPUTS = ("item_list.csv", "aux_list.csv", "user_list.csv", "relation_list.csv", "kg.csv",

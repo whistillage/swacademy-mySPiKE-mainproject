@@ -12,8 +12,8 @@ import preprocess as pp
 from dataset_fixtures import write_raw
 
 ROOT = Path(__file__).resolve().parent.parent
-GOOD = {"seed": 2020, "item_review_cap": 5, "aux_item_cap": 5, "model": "Qwen3-4B",
-        "base_url": "http://localhost:8080/v1", "api_key_env": "LLAMA_API_KEY", "context_length": 8192,
+GOOD = {"seed": 2020, "item_review_cap": 5, "aux_item_cap": 5, "user_item_cap": 5, "user_review_mode": "all",
+        "model": "Qwen3-4B", "base_url": "http://localhost:8080/v1", "api_key_env": "LLAMA_API_KEY", "context_length": 8192,
         "enable_thinking": False, "temperature": 0.0, "top_p": 0.001, "max_tokens": 512, "concurrency": 4,
         "transient_retries": 5, "content_retries": 2, "retry_temperature": 0.7}
 
@@ -51,6 +51,11 @@ def test_settings_as_dict_keeps_key_order():
     ({**GOOD, "item_review_cap": -1}, "0 이상"),
     ({**GOOD, "aux_item_cap": True}, "int"),
     ({**GOOD, "aux_item_cap": 0}, "1 이상"),
+    ({**GOOD, "user_item_cap": 0}, "1 이상"),
+    ({**GOOD, "user_item_cap": True}, "int"),
+    ({**GOOD, "user_review_mode": "latest"}, "all 중 하나"),
+    ({**GOOD, "user_review_mode": ""}, "all 중 하나"),
+    ({**GOOD, "user_review_mode": 1}, "str"),
     ({**GOOD, "temperature": "0"}, "float"),
     ({**GOOD, "top_p": True}, "float"),
     ({**GOOD, "enable_thinking": 0}, "bool"),
@@ -722,7 +727,7 @@ def test_item_raw_ignores_keys_of_other_stages(toy_run, capsys):
     domain, config, out = toy_run
     assert run_cli(domain, config) == 0
     write_config(config, {**GOOD, "model": "Other-8B", "temperature": 0.5, "base_url": "http://other:9/v1",
-                          "aux_item_cap": 3})
+                          "aux_item_cap": 3, "user_item_cap": 3})
     capsys.readouterr()
     assert run_cli(domain, config) == 0
     assert "이미 완료되어 건너뜁니다" in capsys.readouterr().out
@@ -860,7 +865,7 @@ def test_aux_raw_rerun_skips_and_checks_its_keys(aux_run, capsys):
     domain, config, out = aux_run
     assert run_cli(domain, config, "aux_raw") == 0
     before = (out / "raw" / "aux_raw_profiles.jsonl").read_bytes(), read_meta(out)
-    write_config(config, {**GOOD, "item_review_cap": 3, "model": "Other-8B"})     # keys of other stages
+    write_config(config, {**GOOD, "item_review_cap": 3, "model": "Other-8B", "user_item_cap": 3})   # other stages
     capsys.readouterr()
     assert run_cli(domain, config, "aux_raw") == 0
     assert "이미 완료되어 건너뜁니다" in capsys.readouterr().out
