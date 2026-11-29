@@ -7,13 +7,13 @@
 The command line takes only paths and the stage; every other setting lives in the config file
 (design chapter 9). The output folder name is <prep version>_<config file name> (design 8.1).
 
-Implemented stages: item_raw, item_llm, aux_raw.
+Implemented stages: item_raw, item_llm, aux_raw, aux_llm.
 
-Output (design chapter 8):
+Output (design chapter 8), <kind> = item | aux:
     profile/<version>_<method>/raw/item_raw_profiles.jsonl   {"item_idx", "item_id", "text", "review_spans"} per line
     profile/<version>_<method>/raw/aux_raw_profiles.jsonl    {"aux_idx", "aux_id", "text"} per line
-    profile/<version>_<method>/llm/item_llm_log.jsonl        one line per LLM answer or failure, appended
-    profile/<version>_<method>/llm/item_llm_profiles.jsonl   {"item_idx", "item_id", "text"}, when all succeeded
+    profile/<version>_<method>/llm/<kind>_llm_log.jsonl      one line per LLM answer or failure, appended
+    profile/<version>_<method>/llm/<kind>_llm_profiles.jsonl {"<kind>_idx", "<kind>_id", "text"}, when all succeeded
     profile/<version>_<method>/meta.json                     prep hash, per-stage config / inputs / stats
     profile/<version>_<method>/profile.log                   progress lines
 
@@ -723,7 +723,7 @@ async def generate(client, settings: Settings, prompt: str, raw_profile: str, re
                 cut = await with_retries(lambda: trim_reviews(client, settings, prompt, raw_profile, review_spans,
                                                               tokens))
             if cut is None:
-                why = "리뷰를 줄여도 들어가지 않음" if review_spans else "줄일 리뷰 없음 (review_spans 없음)"
+                why = "리뷰를 줄여도 들어가지 않음" if review_spans else "줄일 리뷰 없음"
                 return outcome("too_long", prompt_tokens=tokens, error=f"입력 {tokens} + max_tokens "
                                f"{settings.max_tokens} > context_length {settings.context_length}, {why}")
             messages, tokens, trimmed = chat_messages(prompt, cut[0]), cut[1], True
@@ -764,13 +764,16 @@ class TrackingError(Exception):
 
 # Config keys each stage depends on. Only these are recorded and compared for the stage, so adding
 # keys for later stages to the config file does not invalidate finished stages.
+# LLM stages: the keys that change what the model writes. base_url, api_key_env, concurrency and
+# transient_retries only change how the server is reached, so moving the server or tuning them keeps the
+# stage valid.
+LLM_CONFIG_KEYS = ("seed", "model", "context_length", "enable_thinking", "temperature", "top_p", "max_tokens",
+                   "content_retries", "retry_temperature")
 STAGE_CONFIG_KEYS = {
     "item_raw": ("seed", "item_review_cap"),
-    # Keys that change what the model writes. base_url, api_key_env, concurrency and transient_retries
-    # only change how the server is reached, so moving the server or tuning them keeps the stage valid.
-    "item_llm": ("seed", "model", "context_length", "enable_thinking", "temperature", "top_p", "max_tokens",
-                 "content_retries", "retry_temperature"),
+    "item_llm": LLM_CONFIG_KEYS,
     "aux_raw": ("seed", "aux_item_cap"),
+    "aux_llm": LLM_CONFIG_KEYS,
 }
 
 ITEM_RAW_INPUTS = ("item_list.csv", "aux_list.csv", "user_list.csv", "relation_list.csv", "kg.csv",
@@ -1009,7 +1012,8 @@ STAGE_RUNNERS["aux_raw"] = run_aux_raw
 
 # ---------------------------------------------------------------- LLM stages: run, log, resume (design 6.6)
 
-LLM_STAGES = {"item_llm": "item"}                     # stage -> entity kind (aux_llm, user_llm later)
+LLM_STAGES = {"item_llm": "item", "aux_llm": "aux"}   # stage -> entity kind (user_llm later)
+REVIEW_KINDS = ("item", "user")                       # kinds whose raw profiles carry review_spans (design 8.2)
 WORD_LIMITS = {"item": 150, "aux": 150, "user": 100}  # design 7.1; the limits are written in the prompts
 FAILED_STATUSES = ("too_long", "content_failed", "transient_failed")
 PROGRESS_EVERY = 60.0                                 # seconds between progress lines
@@ -1206,7 +1210,7 @@ async def run_llm_stage(run: "Run", stage: str, http_client=None, sleep=asyncio.
             slots = server["total_slots"]
             log(f"시작: {raw_path} -> {log_path}, 대상 {len(todo):,}개 (이미 성공 {len(rows) - len(todo):,}개), "
                 f"동시 요청 {run.settings.concurrency}" + (f" (서버 슬롯 {slots})" if slots is not None else ""))
-            if any("review_spans" not in row for row in todo):
+            if kind in REVIEW_KINDS and any("review_spans" not in row for row in todo):
                 log(f"주의: {raw_path.name}에 review_spans가 없어 긴 입력의 리뷰를 줄일 수 없습니다 "
                     f"(too_long이 됨). 줄이려면 원시 프로필을 지우고 {source}를 다시 실행하세요")
             await run_requests(client, run.settings, prompt, todo, idx_key, raw_hashes, latest, log_path, log, sleep)
@@ -1247,7 +1251,13 @@ def run_item_llm(run: "Run", http_client=None, sleep=asyncio.sleep):
     asyncio.run(run_llm_stage(run, "item_llm", http_client, sleep))
 
 
+def run_aux_llm(run: "Run", http_client=None, sleep=asyncio.sleep):
+    """Stage aux_llm: raw/aux_raw_profiles.jsonl -> llm/aux_llm_profiles.jsonl (design chapter 6)."""
+    asyncio.run(run_llm_stage(run, "aux_llm", http_client, sleep))
+
+
 STAGE_RUNNERS["item_llm"] = run_item_llm
+STAGE_RUNNERS["aux_llm"] = run_aux_llm
 
 
 # ---------------------------------------------------------------- run

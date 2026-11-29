@@ -256,7 +256,7 @@ def test_generate_too_long_is_not_sent():
     server = FakeServer()
     out, _ = gen(server, dataclasses.replace(SETTINGS, context_length=20, max_tokens=10))
     assert out.status == "too_long" and out.attempt == 0 and out.prompt_tokens > 10 and not out.trimmed
-    assert "context_length 20" in out.error and "review_spans 없음" in out.error and server.chat_bodies() == []
+    assert "context_length 20" in out.error and "줄일 리뷰 없음" in out.error and server.chat_bodies() == []
 
 
 @pytest.mark.parametrize("first", [answer(finish="length"), answer(""), answer("<think>only thinking</think>"),
@@ -704,3 +704,62 @@ def test_item_llm_log_without_record_stops(stage, capsys):
     (stage.out / "llm/item_llm_log.jsonl").write_text("", encoding="utf-8")
     assert stage.cli() == 3
     assert "기록이 없습니다" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------- the aux_llm stage (same code as item_llm)
+
+@pytest.fixture
+def aux_stage(stage) -> Stage:
+    """The toy domain with item_llm and aux_raw done (2 aux)."""
+    assert stage.cli() == 0 and stage.cli("aux_raw") == 0
+    stage.server = FakeServer()
+    return stage
+
+
+def test_aux_llm_writes_log_final_profiles_and_meta(aux_stage):
+    assert aux_stage.cli("aux_llm") == 0
+    raw = aux_stage.jsonl("raw/aux_raw_profiles.jsonl")
+    final = aux_stage.jsonl("llm/aux_llm_profiles.jsonl")
+    assert [(r["aux_idx"], r["aux_id"]) for r in final] == [(0, "A1"), (1, "A2")]
+    assert list(final[0]) == ["aux_idx", "aux_id", "text"]
+
+    lines = aux_stage.jsonl("llm/aux_llm_log.jsonl")
+    assert sorted(line["aux_idx"] for line in lines) == [0, 1]
+    assert all(line["status"] == "ok" and not line["trimmed"] and
+               line["raw_sha256"] == mp.text_hash(raw[line["aux_idx"]]["text"]) for line in lines)
+    bodies = aux_stage.server.chat_bodies()                      # the aux prompt + the aux raw profile
+    assert sorted(b["messages"][1]["content"] for b in bodies) == sorted(r["text"] for r in raw)
+    assert all(b["messages"][0]["content"] == "Summarize the entity." for b in bodies)
+
+    meta = aux_stage.meta()
+    rec = meta["stages"]["aux_llm"]
+    assert (rec["status"], rec["count"], rec["prompt"]) == ("done", 2, "Summarize the entity.")
+    assert list(rec["config"]) == list(mp.LLM_CONFIG_KEYS)
+    assert rec["inputs"] == {"raw/aux_raw_profiles.jsonl": mp.file_hash(aux_stage.out / "raw/aux_raw_profiles.jsonl")}
+    assert rec["output"] == mp.file_hash(aux_stage.out / "llm/aux_llm_profiles.jsonl")
+    assert meta["stages"]["item_llm"]["status"] == "done"       # the item stages are left as they were
+    log = (aux_stage.out / "profile.log").read_text(encoding="utf-8")
+    assert "[aux_llm] 완료: 2개" in log and "단어 제한(150)" in log
+    assert "review_spans가 없어" not in log                      # aux profiles have no reviews, nothing to warn about
+
+
+def test_aux_llm_needs_aux_raw(stage, capsys):
+    assert stage.cli() == 0                                      # item_llm done, aux_raw not run
+    assert stage.cli("aux_llm") == 3
+    assert "aux_raw 단계가 끝나지 않았습니다" in capsys.readouterr().out
+
+
+def test_aux_llm_too_long_has_no_reviews_to_trim(aux_stage, capsys):
+    aux_stage.set_config(context_length=30, max_tokens=10)
+    assert aux_stage.cli("aux_llm") == 4
+    stats = aux_stage.meta()["stages"]["aux_llm"]["stats"]
+    assert stats["failed"]["too_long"] == 2 and aux_stage.server.chat_bodies() == []
+    out = capsys.readouterr().out
+    assert "aux_idx 0 (A1): too_long" in out and "줄일 리뷰 없음" in out
+
+
+def test_aux_llm_rerun_skips(aux_stage, capsys):
+    assert aux_stage.cli("aux_llm") == 0
+    sent = len(aux_stage.server.chat_bodies())
+    assert aux_stage.cli("aux_llm") == 0
+    assert "이미 완료되어 건너뜁니다" in capsys.readouterr().out and len(aux_stage.server.chat_bodies()) == sent
