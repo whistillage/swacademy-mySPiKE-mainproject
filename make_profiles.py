@@ -56,6 +56,7 @@ STAGE_RUNNERS = {}
 CONFIG_KEYS = {
     "seed": int,                 # random selection seed (design 4.3), also the LLM seed (6.3)
     "item_review_cap": int,      # max reviews in an item raw profile (design 5.1)
+    "aux_item_cap": int,         # max linked items in an aux raw profile (design 5.2)
     # LLM stages (design chapter 6), served by llama.cpp's llama-server (OpenAI-compatible API)
     "model": str,                # model name in requests and meta.json
     "base_url": str,             # e.g. http://localhost:8080/v1
@@ -71,7 +72,7 @@ CONFIG_KEYS = {
     "retry_temperature": float,  # temperature of content retries
 }
 AT_LEAST_0 = ("item_review_cap", "temperature", "transient_retries", "content_retries", "retry_temperature")
-AT_LEAST_1 = ("context_length", "max_tokens", "concurrency")
+AT_LEAST_1 = ("aux_item_cap", "context_length", "max_tokens", "concurrency")   # an aux profile needs an item
 
 METHOD_NAME = re.compile(r"[a-z0-9-]+")   # design 8.1: '_' separates prep version and method
 ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -82,6 +83,7 @@ class Settings:
     """Contents of configs/profile/<method>.json."""
     seed: int
     item_review_cap: int
+    aux_item_cap: int
     model: str
     base_url: str
     api_key_env: str
@@ -203,10 +205,11 @@ class Relation:
 
 @dataclass
 class Prep:
-    """What the item raw profiles need from prep/<version>/. Lists are indexed by *_idx."""
+    """What the raw profiles need from prep/<version>/. Lists are indexed by *_idx."""
     meta: dict
     item_ids: list          # item_idx -> item_id
     item_names: list        # item_idx -> name
+    aux_ids: list           # aux_idx -> aux_id
     aux_names: list         # aux_idx -> name
     user_ids: list          # user_idx -> user_id
     relations: list         # rel_idx -> Relation
@@ -299,7 +302,8 @@ def load_prep(prep_dir: Path) -> Prep:
 
     return Prep(meta=meta,
                 item_ids=[r["item_id"] for r in items], item_names=[r["name"] for r in items],
-                aux_names=[r["name"] for r in auxs], user_ids=[r["user_id"] for r in users],
+                aux_ids=[r["aux_id"] for r in auxs], aux_names=[r["name"] for r in auxs],
+                user_ids=[r["user_id"] for r in users],
                 relations=relations, kg=kg, item_reviews=item_reviews)
 
 
@@ -705,6 +709,7 @@ STAGE_CONFIG_KEYS = {
     # only change how the server is reached, so moving the server or tuning them keeps the stage valid.
     "item_llm": ("seed", "model", "context_length", "enable_thinking", "temperature", "top_p", "max_tokens",
                  "content_retries", "retry_temperature"),
+    "aux_raw": ("seed", "aux_item_cap"),
 }
 
 ITEM_RAW_INPUTS = ("item_list.csv", "aux_list.csv", "user_list.csv", "relation_list.csv", "kg.csv",

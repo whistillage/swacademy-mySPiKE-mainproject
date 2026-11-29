@@ -1,6 +1,7 @@
 {
   "seed": 2020,
   "item_review_cap": 5,
+  "aux_item_cap": 5,
   "model": "Qwen3-4B",
   "base_url": "http://localhost:8080/v1",
   "api_key_env": "LLAMA_API_KEY",

@@ -560,6 +560,16 @@ def test_item_llm_rerun_skips(stage, capsys):
     assert "이미 완료되어 건너뜁니다" in capsys.readouterr().out and len(stage.server.chat_bodies()) == sent
 
 
+def test_item_llm_ignores_keys_of_other_stages(stage, capsys):
+    """Keys of later stages (aux_item_cap) and keys that only change how the server is reached do not
+    invalidate a finished item_llm."""
+    assert stage.cli() == 0
+    stage.set_config(aux_item_cap=3, concurrency=2, transient_retries=1)
+    capsys.readouterr()
+    assert stage.cli() == 0
+    assert "이미 완료되어 건너뜁니다" in capsys.readouterr().out
+
+
 def test_item_llm_failures_leave_it_incomplete_and_a_rerun_retries_only_them(stage, capsys):
     stage.set_config(concurrency=1, transient_retries=0)       # one by one, no waiting
     stage.server = FakeServer(chat=[status(503), answer(), status(503), answer()])

@@ -12,10 +12,10 @@ import preprocess as pp
 from dataset_fixtures import write_raw
 
 ROOT = Path(__file__).resolve().parent.parent
-GOOD = {"seed": 2020, "item_review_cap": 5, "model": "Qwen3-4B", "base_url": "http://localhost:8080/v1",
-        "api_key_env": "LLAMA_API_KEY", "context_length": 8192, "enable_thinking": False, "temperature": 0.0,
-        "top_p": 0.001, "max_tokens": 512, "concurrency": 4, "transient_retries": 5, "content_retries": 2,
-        "retry_temperature": 0.7}
+GOOD = {"seed": 2020, "item_review_cap": 5, "aux_item_cap": 5, "model": "Qwen3-4B",
+        "base_url": "http://localhost:8080/v1", "api_key_env": "LLAMA_API_KEY", "context_length": 8192,
+        "enable_thinking": False, "temperature": 0.0, "top_p": 0.001, "max_tokens": 512, "concurrency": 4,
+        "transient_retries": 5, "content_retries": 2, "retry_temperature": 0.7}
 
 
 def write_config(path: Path, data) -> Path:
@@ -49,6 +49,8 @@ def test_settings_as_dict_keeps_key_order():
     ({**GOOD, "seed": 2020.0}, "int"),
     ({**GOOD, "item_review_cap": True}, "int"),
     ({**GOOD, "item_review_cap": -1}, "0 이상"),
+    ({**GOOD, "aux_item_cap": True}, "int"),
+    ({**GOOD, "aux_item_cap": 0}, "1 이상"),
     ({**GOOD, "temperature": "0"}, "float"),
     ({**GOOD, "top_p": True}, "float"),
     ({**GOOD, "enable_thinking": 0}, "bool"),
@@ -286,6 +288,7 @@ def test_load_prep(toy_prep):
     p = mp.load_prep(toy_prep)
     assert p.item_ids == ["I1", "I2", "I3", "I4"]
     assert p.item_names == ["Book One", "Book Two", "Book Three", "Book Four"]
+    assert p.aux_ids == ["A1", "A2"]
     assert p.aux_names == ["Author One", "Genre Two"]
     assert p.user_ids == ["U1", "U2", "U3"]
     assert [r.name for r in p.relations] == ["author", "sequel"]
@@ -373,7 +376,8 @@ def test_main_prep_error_exit_code(toy_prep, tmp_path, monkeypatch, capsys):
 
 def small_prep(relations, item_names, aux_names=()) -> mp.Prep:
     return mp.Prep(meta={}, item_ids=[f"I{i}" for i in range(len(item_names))], item_names=list(item_names),
-                   aux_names=list(aux_names), user_ids=[], relations=relations, kg=[], item_reviews={})
+                   aux_ids=[f"A{k}" for k in range(len(aux_names))], aux_names=list(aux_names), user_ids=[],
+                   relations=relations, kg=[], item_reviews={})
 
 
 REL_AUTHOR = mp.Relation("author", "item", "aux", "{head} lists {tails} as its author",
@@ -634,7 +638,8 @@ def test_item_raw_ignores_keys_of_other_stages(toy_run, capsys):
     """Design 10: only the keys a stage uses are compared, so LLM settings do not touch item_raw."""
     domain, config, out = toy_run
     assert run_cli(domain, config) == 0
-    write_config(config, {**GOOD, "model": "Other-8B", "temperature": 0.5, "base_url": "http://other:9/v1"})
+    write_config(config, {**GOOD, "model": "Other-8B", "temperature": 0.5, "base_url": "http://other:9/v1",
+                          "aux_item_cap": 3})
     capsys.readouterr()
     assert run_cli(domain, config) == 0
     assert "이미 완료되어 건너뜁니다" in capsys.readouterr().out
