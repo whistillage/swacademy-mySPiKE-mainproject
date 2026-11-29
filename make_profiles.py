@@ -21,6 +21,7 @@ Standard library only (Python 3.10+) for the raw-profile stages.
 """
 
 import argparse
+import asyncio
 import csv
 import hashlib
 import json
@@ -30,7 +31,7 @@ import random
 import re
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
 
@@ -484,6 +485,103 @@ def too_long(prompt_tokens: int, settings: Settings) -> bool:
     """Design 6.4 rule 1: input + max_tokens must fit in the context. An input that does not fit is not
     sent. Trimming its reviews (rule 3) is not implemented yet (improvements 4.8)."""
     return prompt_tokens + settings.max_tokens > settings.context_length
+
+
+# ---------------------------------------------------------------- LLM: one entity (design 6.3, 6.5)
+
+THINK_BLOCK = re.compile(r"<think>.*?</think>", re.S)
+BACKOFF_CAP = 60.0   # seconds; transient retries wait 1, 2, 4, ... seconds, at most this
+
+
+class TokenMismatch(ServerError):
+    """Design 6.4 rule 2: the server counted other prompt tokens than the pre-check, so its settings
+    (chat template, context) are not what the pre-check assumed. The whole stage stops."""
+
+
+def clean_answer(text) -> str:
+    """Design 6.3: drop <think>...</think> blocks and outer whitespace. Nothing else is touched."""
+    return THINK_BLOCK.sub("", text or "").strip()
+
+
+@dataclass(frozen=True)
+class Outcome:
+    """One entity's result. The stage writes it as one log line (design 8.4)."""
+    status: str                 # ok / content_failed / transient_failed / too_long
+    attempt: int                # content attempts sent (1 = the first); 0 when nothing was sent
+    temperature: float | None   # of the last attempt
+    seed: int | None            # of the last attempt: seed + attempt - 1, so retries do not repeat themselves
+    finish_reason: str | None
+    prompt_tokens: int | None   # pre-check count; equals the server's count for every answer received
+    completion_tokens: int | None
+    transient_retries: int      # retries after connection errors / timeouts / 5xx, over the whole entity
+    text: str | None            # the cleaned answer (also kept for content failures, to see what went wrong)
+    error: str | None
+
+    def as_dict(self) -> dict:
+        return asdict(self)
+
+
+async def generate(client, settings: Settings, prompt: str, raw_profile: str, sleep=asyncio.sleep) -> Outcome:
+    """Design 6.3-6.5 for one entity: pre-check, request, post-check, retries.
+
+    - too long (6.4 rule 1): not sent, status too_long
+    - connection error / timeout / 5xx (6.5 ②): up to transient_retries retries with growing waits, then
+      transient_failed; a rerun picks the entity up again
+    - empty answer or finish_reason other than "stop" (6.5 ③): up to content_retries more attempts at
+      retry_temperature, then content_failed
+    - prompt token mismatch (6.4 rule 2) or a refused request: TokenMismatch / ServerError, the stage stops
+    """
+    messages = chat_messages(prompt, raw_profile)
+    retries = 0
+
+    async def with_retries(make_request):
+        nonlocal retries
+        for n in range(settings.transient_retries + 1):
+            try:
+                return await make_request()
+            except TransientError:
+                if n == settings.transient_retries:
+                    raise
+                retries += 1
+                await sleep(min(2.0 ** n, BACKOFF_CAP))
+
+    def outcome(status, **fields) -> Outcome:
+        empty = dict(attempt=0, temperature=None, seed=None, finish_reason=None, prompt_tokens=None,
+                     completion_tokens=None, text=None, error=None)
+        return Outcome(status=status, transient_retries=retries, **{**empty, **fields})
+
+    try:
+        tokens = await with_retries(lambda: count_prompt_tokens(client, settings, messages))
+    except TransientError as e:
+        return outcome("transient_failed", error=str(e))
+    if too_long(tokens, settings):
+        return outcome("too_long", prompt_tokens=tokens,
+                       error=f"입력 {tokens} + max_tokens {settings.max_tokens} > context_length {settings.context_length}")
+
+    for attempt in range(1, settings.content_retries + 2):
+        temperature = settings.temperature if attempt == 1 else settings.retry_temperature
+        seed = settings.seed + attempt - 1
+        sent = dict(attempt=attempt, temperature=temperature, seed=seed, prompt_tokens=tokens)
+        try:
+            response = await with_retries(lambda: guarded(client.chat.completions.create(
+                model=settings.model, messages=messages, temperature=temperature, top_p=settings.top_p,
+                max_tokens=settings.max_tokens, seed=seed,
+                extra_body={"chat_template_kwargs": template_kwargs(settings)}), "/v1/chat/completions"))
+        except TransientError as e:
+            return outcome("transient_failed", error=str(e), **sent)
+
+        if not response.choices or response.choices[0].message is None or response.usage is None:
+            raise ServerError(f"/v1/chat/completions 응답에 choices 또는 usage가 없습니다: {str(response)[:200]}")
+        choice, usage = response.choices[0], response.usage
+        if usage.prompt_tokens != tokens:
+            raise TokenMismatch(f"서버가 센 입력 토큰 {usage.prompt_tokens}개가 사전 검사의 {tokens}개와 다릅니다. "
+                                f"서버의 대화 형식(--jinja, chat_template_kwargs)과 문맥 길이 설정을 확인하세요")
+        text = clean_answer(choice.message.content)
+        answer = dict(finish_reason=choice.finish_reason, completion_tokens=usage.completion_tokens, text=text, **sent)
+        if choice.finish_reason == "stop" and text:
+            return outcome("ok", **answer)
+    reason = "빈 응답" if not text else f"finish_reason={choice.finish_reason}"
+    return outcome("content_failed", error=f"재시도 {settings.content_retries}번 후에도 내용 실패: {reason}", **answer)
 
 
 # ---------------------------------------------------------------- output and tracking
