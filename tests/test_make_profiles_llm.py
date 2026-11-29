@@ -30,6 +30,14 @@ class FakeServer:
         self.requests = []
         self.routes = routes
         self.chat = list(chat)
+        self.vocab, self.words = {}, []        # word <-> token id, so /detokenize can give words back
+
+    def token_ids(self, text: str) -> list:
+        for word in text.split():
+            if word not in self.vocab:
+                self.vocab[word] = len(self.words)
+                self.words.append(word)
+        return [self.vocab[word] for word in text.split()]
 
     @staticmethod
     def render(messages, kwargs) -> str:
@@ -47,7 +55,9 @@ class FakeServer:
         if path == "/apply-template":
             return httpx2.Response(200, json={"prompt": self.render(body["messages"], body["chat_template_kwargs"])})
         if path == "/tokenize":
-            return httpx2.Response(200, json={"tokens": list(range(len(body["content"].split())))})
+            return httpx2.Response(200, json={"tokens": self.token_ids(body["content"])})
+        if path == "/detokenize":
+            return httpx2.Response(200, json={"content": " ".join(self.words[i] for i in body["tokens"])})
         if path == "/v1/chat/completions":
             return (self.chat.pop(0) if self.chat else answer())(body, self)
         if path == "/v1/models":
@@ -199,7 +209,7 @@ def test_count_unexpected_answer_is_server_error(path, answer):
 RAW = "'Book A' lists 'X' as its author. Some users say: 'Loved it.'"
 
 
-def gen(server: FakeServer, settings=SETTINGS):
+def gen(server: FakeServer, settings=SETTINGS, raw=RAW, spans=None):
     """Run generate() once; returns (outcome, waits). Waits are recorded instead of slept."""
     waits = []
 
@@ -209,7 +219,7 @@ def gen(server: FakeServer, settings=SETTINGS):
     async def go():
         client = server.client(settings)
         try:
-            return await mp.generate(client, settings, "Be brief.", RAW, sleep=fake_sleep)
+            return await mp.generate(client, settings, "Be brief.", raw, spans, sleep=fake_sleep)
         finally:
             await client.close()
     return asyncio.run(go()), waits
@@ -245,8 +255,8 @@ def test_generate_strips_empty_think_block():
 def test_generate_too_long_is_not_sent():
     server = FakeServer()
     out, _ = gen(server, dataclasses.replace(SETTINGS, context_length=20, max_tokens=10))
-    assert out.status == "too_long" and out.attempt == 0 and out.prompt_tokens > 10
-    assert "context_length 20" in out.error and server.chat_bodies() == []
+    assert out.status == "too_long" and out.attempt == 0 and out.prompt_tokens > 10 and not out.trimmed
+    assert "context_length 20" in out.error and "review_spans 없음" in out.error and server.chat_bodies() == []
 
 
 @pytest.mark.parametrize("first", [answer(finish="length"), answer(""), answer("<think>only thinking</think>"),
@@ -318,7 +328,82 @@ def test_generate_answer_without_usage_stops_everything():
 def test_outcome_as_dict_keys():
     out, _ = gen(FakeServer())
     assert list(out.as_dict()) == ["status", "attempt", "temperature", "seed", "finish_reason", "prompt_tokens",
-                                   "completion_tokens", "transient_retries", "text", "error"]
+                                   "completion_tokens", "transient_retries", "trimmed", "text", "error"]
+
+
+# ---------------------------------------------------------------- trimming reviews (design 6.4 rule 3)
+
+SENTENCE = "'Book A' lists 'X' as its author."
+REVIEWS = [" ".join(f"a{k}" for k in range(40)), "short and sweet", " ".join(f"b{k}" for k in range(30))]
+
+
+def prompt_tokens_of(raw: str, prompt="Be brief.") -> int:
+    """What the fake server counts for this raw profile."""
+    return len(FakeServer.render(mp.chat_messages(prompt, raw), {"enable_thinking": False}).split())
+
+
+@pytest.mark.parametrize("lengths, room, c", [
+    ([40, 3, 30], 53, 25),     # 25 + 3 + 25
+    ([40, 3, 30], 73, 40),     # everything fits: no review is cut
+    ([40, 3, 30], 0, 0),
+    ([40, 3, 30], -1, None),
+    ([5], 4, 4),
+])
+def test_cut_size(lengths, room, c):
+    assert mp.cut_size(lengths, room) == c
+
+
+def test_replace_spans():
+    assert mp.replace_spans("ab'cd'ef'gh'", [[3, 5], [9, 11]], ["X", "Y..."]) == "ab'X'ef'Y...'"
+    assert mp.replace_spans("abc", [], []) == "abc"
+
+
+def test_generate_trims_the_longest_reviews():
+    text, spans = mp.assemble([SENTENCE], REVIEWS)
+    full = prompt_tokens_of(text)
+    settings = dataclasses.replace(SETTINGS, max_tokens=10, context_length=full - 20 + 10)   # 20 tokens too many
+    server = FakeServer()
+    out, _ = gen(server, settings, text, spans)
+    assert (out.status, out.trimmed, out.prompt_tokens) == ("ok", True, full - 20)
+    # 40 + 3 + 30 review tokens must shrink to 53: every review is cut to 25 tokens, the short one stays whole
+    cut = [" ".join(REVIEWS[0].split()[:25]) + "...", REVIEWS[1], " ".join(REVIEWS[2].split()[:25]) + "..."]
+    [body] = server.chat_bodies()
+    assert body["messages"] == mp.chat_messages("Be brief.", mp.replace_spans(text, spans, cut))
+
+
+def test_generate_trim_recounts_until_it_fits():
+    """When the joined text counts more tokens than its parts, the room shrinks and the cut is redone."""
+    text, spans = mp.assemble([SENTENCE], REVIEWS)
+    full = prompt_tokens_of(text)
+    settings = dataclasses.replace(SETTINGS, max_tokens=10, context_length=full - 20 + 10)
+    server = FakeServer(chat=[answer(token_offset=3)])
+    server.routes["/tokenize"] = lambda body: httpx2.Response(200, json={"tokens": server.token_ids(body["content"])
+                                                                         + [0] * (3 * ("..." in body["content"]
+                                                                                       and body["add_special"]))})
+    out, _ = gen(server, settings, text, spans)
+    # round 1: c = 25 counts full - 20 + 3, too many by 3 -> round 2: c = 23 counts full - 24 + 3
+    assert (out.status, out.trimmed, out.prompt_tokens) == ("ok", True, full - 21)
+    assert sum(path == "/apply-template" for path, _, _ in server.requests) == 3
+
+
+def test_generate_too_long_when_cutting_reviews_is_not_enough():
+    text, spans = mp.assemble([SENTENCE], REVIEWS)
+    server = FakeServer()
+    out, _ = gen(server, dataclasses.replace(SETTINGS, max_tokens=10, context_length=15), text, spans)
+    assert out.status == "too_long" and not out.trimmed and "리뷰를 줄여도" in out.error
+    assert server.chat_bodies() == []
+
+
+def test_detokenize_nothing_sends_nothing():
+    server = FakeServer()
+
+    async def go():
+        client = server.client()
+        try:
+            return await mp.detokenize(client, SETTINGS, [])
+        finally:
+            await client.close()
+    assert asyncio.run(go()) == "" and server.requests == []
 
 
 # ---------------------------------------------------------------- stage helpers
@@ -361,12 +446,15 @@ def test_progress_line():
 
 def test_llm_stats():
     ok = {"status": "ok", "attempt": 2, "transient_retries": 1, "prompt_tokens": 100, "completion_tokens": 50,
-          "text": "word " * 151}
+          "trimmed": True, "text": "word " * 151}
     failed = {"status": "too_long", "attempt": 0, "transient_retries": 0, "prompt_tokens": 9000,
               "completion_tokens": None, "text": None}
     stats = mp.llm_stats({0: ok, 1: failed}, 3, "item")
     assert stats["ok"] == 1 and stats["failed"] == {"too_long": 1, "content_failed": 0, "transient_failed": 0}
     assert (stats["not_run"], stats["transient_retries"], stats["content_retries"], stats["over_word_limit"]) == (1, 1, 1, 1)
+    assert stats["trimmed"] == 1
+    old_line = {k: v for k, v in ok.items() if k != "trimmed"}                    # log lines from before trimming
+    assert mp.llm_stats({0: old_line}, 1, "item")["trimmed"] == 0
     assert stats["prompt_tokens"]["max"] == 9000 and stats["words"]["median"] == 151
 
 
@@ -440,7 +528,8 @@ def test_item_llm_writes_log_final_profiles_and_meta(stage):
     assert all(line["status"] == "ok" and line["raw_sha256"] == mp.text_hash(raw[line["item_idx"]]["text"])
                for line in lines)
     assert list(lines[0]) == ["item_idx", "raw_sha256", "status", "attempt", "temperature", "seed", "finish_reason",
-                              "prompt_tokens", "completion_tokens", "transient_retries", "text", "error", "time"]
+                              "prompt_tokens", "completion_tokens", "transient_retries", "trimmed", "text", "error",
+                              "time"]
     bodies = stage.server.chat_bodies()                          # one request per item: item prompt + raw profile
     assert sorted(b["messages"][1]["content"] for b in bodies) == sorted(r["text"] for r in raw)
     assert all(b["messages"] == mp.chat_messages("Summarize the item.", b["messages"][1]["content"]) for b in bodies)
@@ -493,6 +582,31 @@ def test_item_llm_too_long_inputs_are_not_sent(stage, capsys):
     assert stage.cli() == 4
     assert stage.record()["stats"]["failed"]["too_long"] == 4 and stage.server.chat_bodies() == []
     assert "too_long" in capsys.readouterr().out
+
+
+def test_item_llm_trims_reviews_of_long_inputs(stage):
+    rows = stage.jsonl("raw/item_raw_profiles.jsonl")
+    full = [prompt_tokens_of(r["text"], TOY_PROMPTS["item"]) for r in rows]
+    bare = [prompt_tokens_of(mp.replace_spans(r["text"], r["review_spans"], ["..."] * len(r["review_spans"])),
+                             TOY_PROMPTS["item"]) for r in rows]
+    limit = max(bare)                                   # every item fits once its reviews are cut short
+    long_ones = sum(f > limit for f in full)
+    assert long_ones > 0                                # and some only fit that way
+    stage.set_config(context_length=limit + 10, max_tokens=10)
+    assert stage.cli() == 0
+    assert sum(line["trimmed"] for line in stage.jsonl("llm/item_llm_log.jsonl")) == long_ones
+    assert stage.record()["stats"]["trimmed"] == long_ones
+
+
+def test_item_llm_warns_when_raw_profiles_have_no_spans(stage):
+    raw = stage.out / "raw/item_raw_profiles.jsonl"
+    rows = [{k: v for k, v in r.items() if k != "review_spans"} for r in stage.jsonl("raw/item_raw_profiles.jsonl")]
+    raw.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
+    meta = stage.meta()
+    meta["stages"]["item_raw"]["output"] = mp.file_hash(raw)       # as if item_raw had written this older format
+    (stage.out / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    assert stage.cli() == 0
+    assert "review_spans가 없어" in (stage.out / "profile.log").read_text(encoding="utf-8")
 
 
 def test_item_llm_content_failures(stage):

@@ -10,7 +10,7 @@ The command line takes only paths and the stage; every other setting lives in th
 Implemented stages: item_raw, item_llm.
 
 Output (design chapter 8):
-    profile/<version>_<method>/raw/item_raw_profiles.jsonl   {"item_idx", "item_id", "text"} per line
+    profile/<version>_<method>/raw/item_raw_profiles.jsonl   {"item_idx", "item_id", "text", "review_spans"} per line
     profile/<version>_<method>/llm/item_llm_log.jsonl        one line per LLM answer or failure, appended
     profile/<version>_<method>/llm/item_llm_profiles.jsonl   {"item_idx", "item_id", "text"}, when all succeeded
     profile/<version>_<method>/meta.json                     prep hash, per-stage config / inputs / stats
@@ -377,24 +377,44 @@ def review_units(prep: Prep, item: int) -> list:
     return [text for _, texts in pairs for text in texts]
 
 
-def item_raw_profile(prep: Prep, item: int, forward: list, reverse: list, seed: int, review_cap: int) -> str:
-    """Design 5.1: forward sentences, reverse sentences, reviews, joined by one space.
+REVIEW_HEAD = "Some users say: "
+
+
+def item_raw_parts(prep: Prep, item: int, forward: list, reverse: list, seed: int, review_cap: int) -> tuple:
+    """Design 5.1: the sentences (forward, then reverse) and the picked reviews of one item.
     forward: [(rel_idx, tail)] of triples with this item as head (item -> aux, item -> item).
-    reverse: [(head item, rel_idx)] of item -> item triples with this item as tail.
-    Reviews are used as they are: no cutting, quotes kept (the 6.4 trimming belongs to the LLM stage)."""
-    parts = forward_sentences(prep, item, forward) + reverse_sentences(prep, item, reverse)
+    reverse: [(head item, rel_idx)] of item -> item triples with this item as tail."""
+    sentences = forward_sentences(prep, item, forward) + reverse_sentences(prep, item, reverse)
     rng = entity_rng(seed, "item", prep.item_ids[item])
     reviews = pick(review_units(prep, item), review_cap, rng)
-    if reviews:
-        parts.append("Some users say: " + ", ".join(quote(r) for r in reviews))
-    if not parts:
+    if not sentences and not reviews:
         # every item is in at least one triple (spec required condition 1, preprocessing 5.5)
         raise PrepError(f"item {prep.item_ids[item]}: 트리플도 train 리뷰도 없어 프로필을 만들 수 없습니다")
-    return " ".join(parts)
+    return sentences, reviews
 
 
-def build_item_raw_profiles(prep: Prep, seed: int, review_cap: int) -> list:
-    """Item raw profile texts, indexed by item_idx."""
+def assemble(sentences: list, reviews: list) -> tuple:
+    """Design 5.1 layout: the sentences, then `Some users say: '<r1>', '<r2>'`, joined by one space.
+    Reviews are used as they are: no cutting, quotes kept. Also returns review_spans: [start, end) of each
+    review's text inside its quotes, so the LLM stage can trim reviews (design 6.4 rule 3)."""
+    text = " ".join(sentences)
+    spans = []
+    if reviews:
+        text += (" " if text else "") + REVIEW_HEAD
+        for k, review in enumerate(reviews):
+            text += (", " if k else "") + "'"
+            spans.append([len(text), len(text) + len(review)])
+            text += review + "'"
+    return text, spans
+
+
+def item_raw_profile(prep: Prep, item: int, forward: list, reverse: list, seed: int, review_cap: int) -> str:
+    """Design 5.1: one item's raw profile text."""
+    return assemble(*item_raw_parts(prep, item, forward, reverse, seed, review_cap))[0]
+
+
+def build_item_raw_profiles(prep: Prep, seed: int, review_cap: int, with_spans: bool = False) -> list:
+    """Item raw profile texts, or (text, review_spans) pairs with with_spans, indexed by item_idx."""
     forward = [[] for _ in range(prep.n_items)]
     reverse = [[] for _ in range(prep.n_items)]
     for head, rel, tail in prep.kg:
@@ -402,7 +422,9 @@ def build_item_raw_profiles(prep: Prep, seed: int, review_cap: int) -> list:
             forward[head].append((rel, tail))
             if prep.is_item(tail):
                 reverse[tail].append((head, rel))
-    return [item_raw_profile(prep, i, forward[i], reverse[i], seed, review_cap) for i in range(prep.n_items)]
+    profiles = [assemble(*item_raw_parts(prep, i, forward[i], reverse[i], seed, review_cap))
+                for i in range(prep.n_items)]
+    return profiles if with_spans else [text for text, _ in profiles]
 
 
 # ---------------------------------------------------------------- LLM server: client, token count, pre-check
@@ -488,8 +510,77 @@ async def count_prompt_tokens(client, settings: Settings, messages: list) -> int
 
 def too_long(prompt_tokens: int, settings: Settings) -> bool:
     """Design 6.4 rule 1: input + max_tokens must fit in the context. An input that does not fit is not
-    sent. Trimming its reviews (rule 3) is not implemented yet (improvements 4.8)."""
+    sent as it is: its reviews are trimmed (rule 3, trim_reviews) or it fails as too_long."""
     return prompt_tokens + settings.max_tokens > settings.context_length
+
+
+TRIM_MARK = "..."   # ends a cut review (design 6.4 rule 3)
+TRIM_ROUNDS = 5     # recounts after cutting; the joined text tokenizes a little differently from its parts
+
+
+async def tokenize(client, settings: Settings, text: str) -> list:
+    """Token ids of a piece of text on the server (no special tokens added)."""
+    body = {"content": text, "add_special": False, "parse_special": True}
+    answer = await guarded(client.post(f"{server_root(settings.base_url)}/tokenize", cast_to=object, body=body),
+                           "/tokenize")
+    return answer_field(answer, "tokens", list, "/tokenize")
+
+
+async def detokenize(client, settings: Settings, tokens: list) -> str:
+    """The text of token ids. A character split at the end comes back as U+FFFD and is dropped."""
+    if not tokens:
+        return ""
+    answer = await guarded(client.post(f"{server_root(settings.base_url)}/detokenize", cast_to=object,
+                                       body={"tokens": tokens}), "/detokenize")
+    return answer_field(answer, "content", str, "/detokenize").rstrip("�")
+
+
+def cut_size(lengths: list, room: int):
+    """Design 6.4 rule 3: the largest c with sum(min(length, c)) <= room, or None when even c = 0 does not fit."""
+    if room < 0:
+        return None
+    low, high = 0, max(lengths)
+    while low < high:
+        mid = (low + high + 1) // 2
+        if sum(min(n, mid) for n in lengths) <= room:
+            low = mid
+        else:
+            high = mid - 1
+    return low
+
+
+def replace_spans(text: str, spans: list, replacements: list) -> str:
+    """text with each [start, end) span (in order, not overlapping) replaced."""
+    out, pos = [], 0
+    for (start, end), new in zip(spans, replacements):
+        out += [text[pos:start], new]
+        pos = end
+    return "".join(out + [text[pos:]])
+
+
+async def trim_reviews(client, settings: Settings, prompt: str, raw_profile: str, spans: list, prompt_tokens: int):
+    """Design 6.4 rule 3: keep every review, but cut the reviews longer than a token cap c to their first c
+    tokens and end them with "...". c is the largest cap with sum(min(review tokens, c)) within the room
+    left for reviews. Token counts and cuts come from the server's tokenizer, so the result is always the
+    same. The cut profile is counted again, and the room shrunk while it still does not fit.
+    Returns (cut raw profile, its prompt tokens), or None when the profile does not fit even with c = 0."""
+    limit = settings.context_length - settings.max_tokens
+    reviews = [raw_profile[start:end] for start, end in spans]
+    ids = [await tokenize(client, settings, review) for review in reviews]
+    lengths = [len(x) for x in ids]
+    room = sum(lengths) - (prompt_tokens - limit)
+    for _ in range(TRIM_ROUNDS):
+        c = cut_size(lengths, room)
+        if c is None:
+            return None
+        cut = [await detokenize(client, settings, x[:c]) + TRIM_MARK if len(x) > c else review
+               for x, review in zip(ids, reviews)]
+        text = replace_spans(raw_profile, spans, cut)
+        n = await count_prompt_tokens(client, settings, chat_messages(prompt, text))
+        if n <= limit:
+            return text, n
+        room -= n - limit
+    return None
 
 
 # ---------------------------------------------------------------- LLM: one entity (design 6.3, 6.5)
@@ -519,6 +610,7 @@ class Outcome:
     prompt_tokens: int | None   # pre-check count; equals the server's count for every answer received
     completion_tokens: int | None
     transient_retries: int      # retries after connection errors / timeouts / 5xx, over the whole entity
+    trimmed: bool               # reviews were cut to fit the context (design 6.4 rule 3)
     text: str | None            # the cleaned answer (also kept for content failures, to see what went wrong)
     error: str | None
 
@@ -526,10 +618,12 @@ class Outcome:
         return asdict(self)
 
 
-async def generate(client, settings: Settings, prompt: str, raw_profile: str, sleep=asyncio.sleep) -> Outcome:
+async def generate(client, settings: Settings, prompt: str, raw_profile: str, review_spans=None,
+                   sleep=asyncio.sleep) -> Outcome:
     """Design 6.3-6.5 for one entity: pre-check, request, post-check, retries.
 
-    - too long (6.4 rule 1): not sent, status too_long
+    - too long (6.4 rule 1): reviews trimmed to fit (rule 3, needs review_spans); if that cannot make it
+      fit, not sent, status too_long
     - connection error / timeout / 5xx (6.5 ②): up to transient_retries retries with growing waits, then
       transient_failed; a rerun picks the entity up again
     - empty answer or finish_reason other than "stop" (6.5 ③): up to content_retries more attempts at
@@ -552,21 +646,29 @@ async def generate(client, settings: Settings, prompt: str, raw_profile: str, sl
 
     def outcome(status, **fields) -> Outcome:
         empty = dict(attempt=0, temperature=None, seed=None, finish_reason=None, prompt_tokens=None,
-                     completion_tokens=None, text=None, error=None)
+                     completion_tokens=None, trimmed=False, text=None, error=None)
         return Outcome(status=status, transient_retries=retries, **{**empty, **fields})
 
+    trimmed = False
     try:
         tokens = await with_retries(lambda: count_prompt_tokens(client, settings, messages))
+        if too_long(tokens, settings):
+            cut = None
+            if review_spans:
+                cut = await with_retries(lambda: trim_reviews(client, settings, prompt, raw_profile, review_spans,
+                                                              tokens))
+            if cut is None:
+                why = "리뷰를 줄여도 들어가지 않음" if review_spans else "줄일 리뷰 없음 (review_spans 없음)"
+                return outcome("too_long", prompt_tokens=tokens, error=f"입력 {tokens} + max_tokens "
+                               f"{settings.max_tokens} > context_length {settings.context_length}, {why}")
+            messages, tokens, trimmed = chat_messages(prompt, cut[0]), cut[1], True
     except TransientError as e:
         return outcome("transient_failed", error=str(e))
-    if too_long(tokens, settings):
-        return outcome("too_long", prompt_tokens=tokens,
-                       error=f"입력 {tokens} + max_tokens {settings.max_tokens} > context_length {settings.context_length}")
 
     for attempt in range(1, settings.content_retries + 2):
         temperature = settings.temperature if attempt == 1 else settings.retry_temperature
         seed = settings.seed + attempt - 1
-        sent = dict(attempt=attempt, temperature=temperature, seed=seed, prompt_tokens=tokens)
+        sent = dict(attempt=attempt, temperature=temperature, seed=seed, prompt_tokens=tokens, trimmed=trimmed)
         try:
             response = await with_retries(lambda: guarded(client.chat.completions.create(
                 model=settings.model, messages=messages, temperature=temperature, top_p=settings.top_p,
@@ -742,10 +844,12 @@ def run_item_raw(run: "Run"):
     log(f"시작: {run.prep_dir} -> {output}")
 
     prep = load_prep(run.prep_dir)
-    texts = build_item_raw_profiles(prep, run.settings.seed, run.settings.item_review_cap)
+    profiles = build_item_raw_profiles(prep, run.settings.seed, run.settings.item_review_cap, with_spans=True)
     write_atomic(output, "".join(
-        json.dumps({"item_idx": i, "item_id": prep.item_ids[i], "text": t}, ensure_ascii=False) + "\n"
-        for i, t in enumerate(texts)))
+        json.dumps({"item_idx": i, "item_id": prep.item_ids[i], "text": t, "review_spans": spans},
+                   ensure_ascii=False) + "\n"
+        for i, (t, spans) in enumerate(profiles)))
+    texts = [t for t, _ in profiles]
 
     stats = item_raw_stats(prep, texts, run.settings.item_review_cap)
     record.update(status="done", finished=now(), count=len(texts), output=file_hash(output), stats=stats)
@@ -835,6 +939,7 @@ def llm_stats(latest: dict, n: int, kind: str) -> dict:
         "ok": len(ok),
         "failed": {s: sum(line["status"] == s for line in lines) for s in FAILED_STATUSES},
         "not_run": n - len(lines),
+        "trimmed": sum(bool(line.get("trimmed")) for line in ok),
         "transient_retries": sum(line["transient_retries"] for line in lines),
         "content_retries": sum(max(line["attempt"] - 1, 0) for line in lines),
         "over_word_limit": sum(w > WORD_LIMITS[kind] for w in words),
@@ -884,7 +989,7 @@ async def run_requests(client, settings: Settings, prompt: str, todo: list, idx_
             while queue:
                 row = queue.pop()
                 i = row[idx_key]
-                outcome = await generate(client, settings, prompt, row["text"], sleep)
+                outcome = await generate(client, settings, prompt, row["text"], row.get("review_spans"), sleep)
                 line = {idx_key: i, "raw_sha256": raw_hashes[i], **outcome.as_dict(), "time": now()}
                 f.write(json.dumps(line, ensure_ascii=False) + "\n")
                 f.flush()
@@ -960,6 +1065,9 @@ async def run_llm_stage(run: "Run", stage: str, http_client=None, sleep=asyncio.
             slots = server["total_slots"]
             log(f"시작: {raw_path} -> {log_path}, 대상 {len(todo):,}개 (이미 성공 {len(rows) - len(todo):,}개), "
                 f"동시 요청 {run.settings.concurrency}" + (f" (서버 슬롯 {slots})" if slots is not None else ""))
+            if any("review_spans" not in row for row in todo):
+                log(f"주의: {raw_path.name}에 review_spans가 없어 긴 입력의 리뷰를 줄일 수 없습니다 "
+                    f"(too_long이 됨). 줄이려면 원시 프로필을 지우고 {source}를 다시 실행하세요")
             await run_requests(client, run.settings, prompt, todo, idx_key, raw_hashes, latest, log_path, log, sleep)
         finally:
             await client.close()
@@ -988,7 +1096,8 @@ async def run_llm_stage(run: "Run", stage: str, http_client=None, sleep=asyncio.
         for i in range(len(rows))))
     record.update(status="done", finished=now(), count=len(rows), output=file_hash(output))
     save_meta(run, meta)
-    log(f"완료: {len(rows):,}개, 재시도 일시적 {stats['transient_retries']:,} / 내용 {stats['content_retries']:,}, "
+    log(f"완료: {len(rows):,}개, 리뷰를 줄인 것 {stats['trimmed']:,}, "
+        f"재시도 일시적 {stats['transient_retries']:,} / 내용 {stats['content_retries']:,}, "
         f"단어 제한({WORD_LIMITS[kind]}) 초과 {stats['over_word_limit']:,}")
 
 

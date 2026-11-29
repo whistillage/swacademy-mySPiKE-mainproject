@@ -528,6 +528,34 @@ def test_item_raw_empty_profile_is_prep_error():
         mp.build_item_raw_profiles(p, 2020, 5)
 
 
+def test_assemble_text_and_review_spans():
+    reviews = ["Loved it, 'truly'.", "Meh"]
+    text, spans = mp.assemble(["'A' is about 'X'.", "'A' lists 'Y' as its author."], reviews)
+    assert text == "'A' is about 'X'. 'A' lists 'Y' as its author. Some users say: 'Loved it, 'truly'.', 'Meh'"
+    assert [text[s:e] for s, e in spans] == reviews
+    assert all(text[s - 1] == "'" and text[e] == "'" for s, e in spans)       # spans exclude the quotes
+
+
+def test_assemble_without_reviews_or_without_sentences():
+    assert mp.assemble(["'A' is about 'X'."], []) == ("'A' is about 'X'.", [])
+    text, spans = mp.assemble([], ["Only a review"])
+    assert text == "Some users say: 'Only a review'" and text[spans[0][0]:spans[0][1]] == "Only a review"
+
+
+def test_item_raw_texts_with_spans_are_the_same_texts(toy_prep):
+    p = mp.load_prep(toy_prep)
+    with_spans = mp.build_item_raw_profiles(p, 2020, 5, with_spans=True)
+    assert [t for t, _ in with_spans] == mp.build_item_raw_profiles(p, 2020, 5)
+    for i, (text, spans) in enumerate(with_spans):
+        assert [text[s:e] for s, e in spans] == mp.item_raw_parts(p, i, *_edges(p, i), 2020, 5)[1]
+
+
+def _edges(p, item):
+    forward = [(rel, tail) for head, rel, tail in p.kg if head == item]
+    reverse = [(head, rel) for head, rel, tail in p.kg if tail == item and p.is_item(head)]
+    return forward, reverse
+
+
 # ---------------------------------------------------------------- output and tracking
 
 def run_cli(domain: Path, config: Path, stage="item_raw") -> int:
@@ -551,8 +579,10 @@ def test_item_raw_cli_writes_profiles_and_meta(toy_run, capsys):
     assert run_cli(domain, config) == 0
     lines = (out / "raw" / "item_raw_profiles.jsonl").read_text(encoding="utf-8").splitlines()
     rows = [json.loads(l) for l in lines]
-    expected = mp.build_item_raw_profiles(mp.load_prep(domain / "prep" / "v1"), 2020, 5)
-    assert rows == [{"item_idx": i, "item_id": f"I{i + 1}", "text": t} for i, t in enumerate(expected)]
+    expected = mp.build_item_raw_profiles(mp.load_prep(domain / "prep" / "v1"), 2020, 5, with_spans=True)
+    assert rows == [{"item_idx": i, "item_id": f"I{i + 1}", "text": t, "review_spans": s}
+                    for i, (t, s) in enumerate(expected)]
+    expected = [t for t, _ in expected]
 
     meta = read_meta(out)
     assert meta["domain"] == "toy" and meta["prep_version"] == "v1" and meta["config_file"] == "qwen3-4b.json"
