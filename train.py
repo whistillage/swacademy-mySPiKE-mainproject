@@ -1,14 +1,21 @@
 """Train and evaluate SPiKE with the SPiKE authors' training procedure (training design v1.0; NOTICE.md).
 
+    python train.py data/<domain> --profile <profile version> --embedding <encoder> --config configs/train/<name>.json
+
+    e.g. python train.py data/book --profile v1_qwen3-4b --embedding simcse-roberta-large --config configs/train/spike.json
+
+Reads prep/<prep version>/ (train, valid, test, kg.csv; the version comes from the profile meta.json),
+profile/<profile version>/meta.json and profile/<profile version>/emb/<encoder>/ (design chapter 4). Before
+training it checks that the embeddings were made from this profile and the profile from this prep
+(design 4.4). The best epoch is picked on valid; test is evaluated once with the best parameters, leaving
+out the user's train and valid items (design chapter 5). Output: data/<domain>/train/<YYYYMMDD-HHMMSS>_<config
+name>/ (design 6.1).
+
     python train.py --author-data <authors' data folder> --config configs/train/spike.json --out <folder>
 
-    e.g. python train.py --author-data ../SPiKE/spike/datasets/kg/amazon-book_kg \
-             --config configs/train/spike.json --out runs/author-book
-
-Step 5-1: reads the authors' data format (train.txt, test.txt, kg_final.txt, user/item/entity_embeddings.npz)
-and, like the authors, picks the best epoch with test.txt. This reproduces the authors' run, which checks
-that merging their code into this file changed nothing. Our data layout (prep / profile / embeddings) comes
-in step 5-2, validation-based selection and run records in step 5-3.
+Check only, removed before step 5-5: reads the authors' data format (train.txt, test.txt, kg_final.txt,
+user/item/entity_embeddings.npz) and, like the authors, picks the best epoch with test.txt. Reproducing the
+authors' losses shows the computation is still theirs after a change to this file or spike_model.py.
 
 Source: the authors' spike/main.py, config/configurator.py, data_utils/data_handler_kg.py,
 data_utils/datasets_kg.py, trainer/trainer.py (Trainer), trainer/metrics.py and trainer/logger.py (Apache
@@ -16,12 +23,16 @@ License 2.0, LICENSE-SPiKE.txt); the model is in spike_model.py. NOTICE.md lists
 data, sampling negatives and evaluating keep the authors' order of operations, so random numbers are drawn
 in the same order and the losses come out the same.
 
-Output (--out): train.log (loss per epoch, evaluations), best.pth (best model parameters), tensorboard/.
+Output folder: train.log (loss per epoch, evaluations), best.pth (best model parameters), tensorboard/.
+
+Exit codes: 0 success, 2 config error (command line, config file, missing folder, no GPU), 3 tracking error
+(the input records do not match each other or the files).
 
 Needs requirements-gpu.txt (torch, torch_geometric, torch_scatter, scipy, tensorboard) and Python 3.10+.
 """
 
 import argparse
+import csv
 import json
 import random
 import sys
@@ -38,7 +49,7 @@ import scipy.sparse as sp
 import torch
 import torch.utils.data as tud
 
-from make_profiles import type_ok
+from make_profiles import METHOD_NAME, TrackingError, file_hash, type_ok
 
 
 # ---------------------------------------------------------------- config file (design 3.3)
@@ -186,6 +197,7 @@ class Data:
     train_user_dict: dict
     select_set: tuple               # (answers, items left out) that picks the best epoch
     test_set: tuple
+    select_name: str                # what select_set is, for the log: "valid" (ours) or "test" (the authors')
 
 
 def read_cf(file_name) -> np.ndarray:
@@ -257,7 +269,148 @@ def load_author_data(folder: Path, device: str) -> Data:
     kg_edges = triplets[:, [0, 2, 1]]                                 # head, tail, relation
     test_set = (test_user_dict, train_user_dict)
     return Data(counts, text_user_emb, text_entity_emb, ui_matrix(train_cf, n_users, n_items), kg_edges,
-                train_cf, train_user_dict, select_set=test_set, test_set=test_set)
+                train_cf, train_user_dict, select_set=test_set, test_set=test_set, select_name="test")
+
+
+# ---------------------------------------------------------------- our data layout (design chapter 4)
+
+NPZ_FILES = ("item_embeddings.npz", "aux_embeddings.npz", "user_embeddings.npz")
+
+
+@dataclass(frozen=True)
+class Inputs:
+    """The three folders a run reads. prep_version comes from the profile meta.json (design 3.3)."""
+    domain_dir: Path
+    profile_version: str
+    embedding: str
+    prep_version: str
+
+    @property
+    def prep_dir(self) -> Path:
+        return self.domain_dir / "prep" / self.prep_version
+
+    @property
+    def profile_dir(self) -> Path:
+        return self.domain_dir / "profile" / self.profile_version
+
+    @property
+    def emb_dir(self) -> Path:
+        return self.profile_dir / "emb" / self.embedding
+
+
+def read_json(file: Path) -> dict:
+    with open(file, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def find_inputs(domain_dir: Path, profile_version: str, embedding: str) -> Inputs:
+    """The folders, each with its meta.json. Raises ValueError (a config error) when one is missing."""
+    profile_dir = domain_dir / "profile" / profile_version
+    emb_dir = profile_dir / "emb" / embedding
+    for name, folder in (("프로필", profile_dir), ("임베딩", emb_dir)):
+        if not (folder / "meta.json").is_file():
+            raise ValueError(f"{name} 폴더가 없거나 meta.json이 없습니다: {folder}")
+    prep_version = read_json(profile_dir / "meta.json").get("prep_version")
+    if not isinstance(prep_version, str):
+        raise TrackingError(f"{profile_dir / 'meta.json'}에 prep_version이 없습니다")
+    inputs = Inputs(domain_dir, profile_version, embedding, prep_version)
+    if not (inputs.prep_dir / "meta.json").is_file():
+        raise ValueError(f"prep 폴더가 없거나 meta.json이 없습니다: {inputs.prep_dir} (프로필의 prep_version)")
+    return inputs
+
+
+def check_records(inputs: Inputs) -> dict:
+    """Design 4.4: the embeddings are finished and unchanged, made from this profile, which was made from
+    this prep. Raises TrackingError listing every mismatch. Returns the hashes of what the run reads."""
+    emb_meta = read_json(inputs.emb_dir / "meta.json")
+    profile_meta = read_json(inputs.profile_dir / "meta.json")
+    hashes = {"prep/meta.json": file_hash(inputs.prep_dir / "meta.json"),
+              "profile/meta.json": file_hash(inputs.profile_dir / "meta.json"),
+              "emb/meta.json": file_hash(inputs.emb_dir / "meta.json")}
+    problems = []
+    if emb_meta.get("status") != "done":
+        problems.append(f"임베딩이 완료되지 않았습니다 ({inputs.emb_dir / 'meta.json'})")
+    for name in NPZ_FILES:
+        file = inputs.emb_dir / name
+        if not file.is_file():
+            problems.append(f"임베딩 파일이 없습니다: {file}")
+            continue
+        hashes[f"emb/{name}"] = file_hash(file)
+        if emb_meta.get("outputs", {}).get(name) != hashes[f"emb/{name}"]:
+            problems.append(f"{name}이 임베딩 기록 이후 바뀌었습니다")
+    if emb_meta.get("inputs", {}).get("meta.json") != hashes["profile/meta.json"]:
+        problems.append("임베딩이 지금의 프로필 meta.json으로 만든 것이 아닙니다 (프로필이 바뀌었으면 임베딩을 다시 만드세요)")
+    if profile_meta.get("prep_meta_sha256") != hashes["prep/meta.json"]:
+        problems.append("프로필이 지금의 prep meta.json으로 만든 것이 아닙니다")
+    if problems:
+        raise TrackingError("입력 기록이 서로 맞지 않습니다:\n  - " + "\n  - ".join(problems))
+    return hashes
+
+
+def checked_vectors(npz_path: Path, first: int, count: int) -> np.ndarray:
+    """An embeddings .npz whose ids must be first, first + 1, ..., first + count - 1 (design 4.4)."""
+    npz = np.load(npz_path)
+    ids = [int(i) for i in npz["ids"]]
+    if sorted(ids) != list(range(first, first + count)):
+        raise TrackingError(f"{npz_path.name}의 번호가 prep과 맞지 않습니다: {first}부터 {count:,}개여야 합니다 "
+                            f"(지금 {len(ids):,}개, {min(ids, default=None)} ~ {max(ids, default=None)})")
+    return sorted_vectors(npz_path)
+
+
+def read_kg_csv(file: Path) -> np.ndarray:
+    """prep kg.csv (head,relation,tail with a header) -> int32 [head, relation, tail] rows, the authors'
+    kg_final.txt numbering (design 4.2)."""
+    with open(file, encoding="utf-8", newline="") as f:
+        rows = [(int(r["head"]), int(r["relation"]), int(r["tail"])) for r in csv.DictReader(f)]
+    return np.array(rows, dtype=np.int32).reshape(-1, 3)
+
+
+def check_range(cf: np.ndarray, name: str, n_users: int, n_items: int):
+    if len(cf) and (cf[:, 0].min() < 0 or cf[:, 0].max() >= n_users or cf[:, 1].min() < 0 or cf[:, 1].max() >= n_items):
+        raise TrackingError(f"{name}에 prep 개수(사용자 {n_users:,}, 아이템 {n_items:,})를 벗어난 번호가 있습니다")
+
+
+def load_data(inputs: Inputs, device: str) -> Data:
+    """Our layout (design chapter 4): counts from the prep meta.json (4.3), valid picks the best epoch and
+    test leaves out the user's train and valid items (5.2)."""
+    prep = read_json(inputs.prep_dir / "meta.json")
+    try:
+        n_users, n_items, n_aux, n_relations = (int(prep[k]) for k in ("n_users", "n_items", "n_aux", "n_relations"))
+    except (KeyError, TypeError, ValueError):
+        raise TrackingError(f"{inputs.prep_dir / 'meta.json'}에 n_users, n_items, n_aux, n_relations가 없습니다") from None
+    counts = {"user_num": n_users, "item_num": n_items, "entity_num": n_items + n_aux,
+              "node_num": n_items + n_aux + n_users, "relation_num": 2 * n_relations + 1}
+
+    user_vec = checked_vectors(inputs.emb_dir / "user_embeddings.npz", 0, n_users)
+    item_vec = checked_vectors(inputs.emb_dir / "item_embeddings.npz", 0, n_items)
+    aux_vec = checked_vectors(inputs.emb_dir / "aux_embeddings.npz", n_items, n_aux)
+    if not user_vec.shape[1] == item_vec.shape[1] == aux_vec.shape[1]:
+        raise TrackingError(f"임베딩 차원이 서로 다릅니다: 사용자 {user_vec.shape[1]}, 아이템 {item_vec.shape[1]}, "
+                            f"aux {aux_vec.shape[1]}")
+
+    split = {name: read_cf(inputs.prep_dir / f"{name}.txt") for name in ("train", "valid", "test")}
+    for name, cf in split.items():
+        check_range(cf, f"{name}.txt", n_users, n_items)
+    kg = read_kg_csv(inputs.prep_dir / "kg.csv")
+    if len(kg) == 0:
+        raise TrackingError(f"{inputs.prep_dir / 'kg.csv'}에 삼중항이 없습니다")
+    if kg[:, [0, 2]].min() < 0 or kg[:, [0, 2]].max() >= counts["entity_num"] or kg[:, 1].min() < 0 \
+            or kg[:, 1].max() >= n_relations:
+        raise TrackingError(f"kg.csv에 prep 개수(노드 {counts['entity_num']:,}, 관계 {n_relations})를 벗어난 번호가 있습니다")
+    triplets = full_kg(kg)
+    if int(triplets[:, 1].max()) + 1 != counts["relation_num"]:
+        raise TrackingError(f"kg.csv의 관계 번호가 prep의 관계 {n_relations}개와 맞지 않습니다 (쓰지 않는 관계가 있음)")
+
+    train_user_dict, valid_user_dict, test_user_dict = (user_dict(split[n]) for n in ("train", "valid", "test"))
+    seen = defaultdict(list)                      # test leaves out train and valid items (design 5.2)
+    for u in test_user_dict:
+        seen[u] = train_user_dict[u] + valid_user_dict[u]
+    return Data(counts,
+                torch.from_numpy(user_vec).to(device),
+                torch.from_numpy(np.concatenate([item_vec, aux_vec], axis=0)).to(device),
+                ui_matrix(split["train"], n_users, n_items), triplets[:, [0, 2, 1]],
+                split["train"], train_user_dict,
+                select_set=(valid_user_dict, train_user_dict), test_set=(test_user_dict, seen), select_name="valid")
 
 
 # ---------------------------------------------------------------- evaluation (authors' metrics.py)
@@ -366,15 +519,16 @@ def fit(cfg: dict, data: Data, out: Path, device: str, log) -> dict:
     test_loader = tud.DataLoader(EvalDataset(*data.test_set), batch_size=cfg["eval_batch_size"], shuffle=False)
     writer = SummaryWriter(log_dir=str(out / "tensorboard"))
 
+    name = data.select_name
     best_metric, best_epoch, best_state, patience_used = -1e9, 0, None, 0
     for epoch in range(cfg["epochs"]):
         train_epoch(model, optimizer, train_loader, epoch, cfg["epochs"], cfg["batch_size"], device, log, writer)
         if epoch % cfg["eval_step"] == 0:
             result = evaluate(model, select_loader, cfg["topk"], device)
             for j, k in enumerate(cfg["topk"]):
-                writer.add_scalar(f"recall@{k}/select", result["recall"][j], epoch)
-                writer.add_scalar(f"ndcg@{k}/select", result["ndcg"][j], epoch)
-            log(f"Epoch {epoch:3d} select {format_eval(result, cfg['topk'])}")
+                writer.add_scalar(f"recall@{k}/{name}", result["recall"][j], epoch)
+                writer.add_scalar(f"ndcg@{k}/{name}", result["ndcg"][j], epoch)
+            log(f"Epoch {epoch:3d} {name} {format_eval(result, cfg['topk'])}")
             if result["recall"][0] > best_metric:
                 best_metric, best_epoch, best_state, patience_used = result["recall"][0], epoch, deepcopy(model.state_dict()), 0
                 log("Score increased. Copying the best model ...")
@@ -387,45 +541,87 @@ def fit(cfg: dict, data: Data, out: Path, device: str, log) -> dict:
     log(f"Best Epoch {best_epoch}")
     model.load_state_dict(best_state)
     selected = evaluate(model, select_loader, cfg["topk"], device)
-    log(f"select {format_eval(selected, cfg['topk'])}")
+    log(f"best {name} {format_eval(selected, cfg['topk'])}")
     test = evaluate(model, test_loader, cfg["topk"], device)
-    log(f"test {format_eval(test, cfg['topk'])}")
+    log(f"best test {format_eval(test, cfg['topk'])}")
     torch.save(best_state, out / "best.pth")
     writer.close()
-    return {"best_epoch": best_epoch, "epochs_run": epoch + 1, "select": selected, "test": test}
+    return {"best_epoch": best_epoch, "epochs_run": epoch + 1, name: selected, "test": test}
 
 
 # ---------------------------------------------------------------- driver
 
 def parse_args(argv=None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="SPiKE training (the authors' procedure)")
-    p.add_argument("--author-data", required=True, type=Path, help="the authors' data folder, e.g. amazon-book_kg")
+    p = argparse.ArgumentParser(description="SPiKE training (the authors' procedure) on data/<domain>")
+    p.add_argument("domain_dir", nargs="?", type=Path, help="domain folder, e.g. data/book")
+    p.add_argument("--profile", help="profile version, e.g. v1_qwen3-4b")
+    p.add_argument("--embedding", help="embedding name (its config file name), e.g. simcse-roberta-large")
     p.add_argument("--config", required=True, type=Path, help="configs/train/<name>.json")
-    p.add_argument("--out", required=True, type=Path, help="output folder")
     p.add_argument("--device", default="cuda", help="cuda or cpu (default cuda)")
+    p.add_argument("--author-data", type=Path,
+                   help="check only (removed before step 5-5): the authors' data folder, read as they do")
+    p.add_argument("--out", type=Path, help="output folder, with --author-data only")
     return p.parse_args(argv)
 
 
+def check_arguments(a: argparse.Namespace):
+    """Either our data (domain folder, --profile, --embedding) or --author-data with --out. ValueError."""
+    if a.author_data:
+        if a.domain_dir or a.profile or a.embedding:
+            raise ValueError("--author-data는 도메인 폴더, --profile, --embedding과 함께 쓸 수 없습니다")
+        if not a.out:
+            raise ValueError("--author-data에는 --out이 필요합니다")
+        if not a.author_data.is_dir():
+            raise ValueError(f"데이터 폴더가 없습니다: {a.author_data}")
+        return
+    missing = [name for name, value in (("도메인 폴더", a.domain_dir), ("--profile", a.profile),
+                                        ("--embedding", a.embedding)) if not value]
+    if missing:
+        raise ValueError(f"{', '.join(missing)}이 필요합니다")
+    if a.out:
+        raise ValueError(f"--out은 --author-data에만 씁니다 (출력은 {a.domain_dir / 'train'} 아래)")
+    if a.config.suffix != ".json" or not METHOD_NAME.fullmatch(a.config.stem):
+        raise ValueError(f"설정 파일 이름은 영어 소문자, 숫자, '-'만 쓴 .json이어야 합니다: {a.config.name}")
+
+
 def main(argv=None) -> int:
-    """Exit codes: 0 success, 2 config error (command line, config file, missing folder or device)."""
+    """Exit codes: 0 success, 2 config error (command line, config file, missing folder, no GPU),
+    3 tracking error (input records that do not match each other or the files)."""
     a = parse_args(argv)
     try:
         cfg = load_config(a.config)
-        if not a.author_data.is_dir():
-            raise ValueError(f"데이터 폴더가 없습니다: {a.author_data}")
+        check_arguments(a)
         if a.device.startswith("cuda") and not torch.cuda.is_available():
             raise ValueError("CUDA를 쓸 수 없습니다 (--device cpu로 실행하거나 GPU를 확인하세요)")
+        inputs = None if a.author_data else find_inputs(a.domain_dir, a.profile, a.embedding)
     except ValueError as e:
         print(f"설정 오류: {e}")
         return 2
-    a.out.mkdir(parents=True, exist_ok=True)
-    log = Log(a.out / "train.log")
-    log(f"config {a.config}: {json.dumps(cfg)}")
+    except TrackingError as e:
+        print(f"추적 오류: {e}")
+        return 3
+
     start = time.monotonic()
     init_seed(cfg["seed"])
-    data = load_author_data(a.author_data, a.device)
-    log(f"data {a.author_data}: {data.counts}, train pairs {len(data.train_cf):,}")
-    result = fit(cfg, data, a.out, a.device, log)
+    if a.author_data:
+        data, source, out = load_author_data(a.author_data, a.device), a.author_data, a.out
+    else:
+        try:
+            check_records(inputs)
+            data = load_data(inputs, a.device)
+        except TrackingError as e:
+            print(f"추적 오류: {e}")
+            return 3
+        source = f"{inputs.prep_dir} + {inputs.emb_dir}"
+        out = a.domain_dir / "train" / f"{datetime.now():%Y%m%d-%H%M%S}_{a.config.stem}"
+        if out.exists():
+            print(f"설정 오류: 실행 폴더가 이미 있습니다: {out}")
+            return 2
+    out.mkdir(parents=True, exist_ok=True)
+    log = Log(out / "train.log")
+    log(f"config {a.config}: {json.dumps(cfg)}")
+    log(f"data {source}: {data.counts}, train pairs {len(data.train_cf):,}, best epoch picked on {data.select_name}")
+    result = fit(cfg, data, out, a.device, log)
     log(f"done: best epoch {result['best_epoch']}, {result['epochs_run']} epochs, "
         f"{(time.monotonic() - start) / 60:.1f} min")
     return 0

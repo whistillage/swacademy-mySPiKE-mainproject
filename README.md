@@ -122,10 +122,14 @@ python make_embeddings.py data/<domain> --profile v1_qwen3-4b --config configs/e
 # 우리 인코더가 저자 글에서 저자 벡터를 그대로 내는지 확인 (풀링 3가지를 비교, 읽기만 함)
 python tools/check_author_embeddings.py ../SPiKE/spike/datasets/kg/amazon-book_kg --config configs/embedding/simcse-roberta-large.json
 
-# 학습 (Step 5, 진행 중). 지금은 저자 데이터 형식만 읽는다: 저자 실행을 재현해 합친 코드를 확인하는 용도
-python train.py --author-data ../SPiKE/spike/datasets/kg/amazon-book_kg --config configs/train/spike.json --out <folder>
-#   출력: <folder>/train.log, best.pth, tensorboard/. 저자처럼 test로 best epoch를 고른다
-#   우리 데이터(prep·프로필·임베딩) 읽기와 valid로 고르기는 다음 스텝에서 더한다
+# 학습 (Step 5, 진행 중. 임베딩까지 끝나야 실행된다)
+python train.py data/<domain> --profile v1_qwen3-4b --embedding simcse-roberta-large --config configs/train/spike.json
+#   prep 버전은 프로필 meta.json에서 가져온다. 학습 전에 임베딩 -> 프로필 -> prep 기록이 이어지는지 확인한다
+#   valid로 best epoch를 고르고, test는 마지막에 한 번 평가한다 (train·valid 아이템은 순위에서 뺌)
+#   출력: data/<domain>/train/<YYYYMMDD-HHMMSS>_<설정 파일 이름>/ (train.log, best.pth, tensorboard/)
+#   종료 코드: 0 성공 / 2 설정 오류 / 3 추적 오류 (입력 기록이 서로 맞지 않음)
+#   확인용 (Step 5-5 전에 지움): 저자 데이터를 저자 방식(test로 고르기)대로 읽어 저자 실행을 재현한다
+#     python train.py --author-data ../SPiKE/spike/datasets/kg/amazon-book_kg --config configs/train/spike.json --out <folder>
 
 # 저자 book 데이터 -> 명세 형식 5개 파일 (data/book/raw/)
 python tools/convert_book.py ../SPiKE/spike/datasets/kg/amazon-book_kg data/book/raw

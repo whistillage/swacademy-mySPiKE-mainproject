@@ -1,5 +1,5 @@
-"""train.py and spike_model.py on toy data in the authors' format, on the CPU (no GPU or real data needed).
-Skipped without the training packages (requirements-gpu.txt)."""
+"""train.py and spike_model.py on toy data in our layout and in the authors' format, on the CPU (no GPU or
+real data needed). Skipped without the training packages (requirements-gpu.txt)."""
 
 import json
 from pathlib import Path
@@ -10,6 +10,7 @@ np = pytest.importorskip("numpy")
 torch = pytest.importorskip("torch")
 pytest.importorskip("scipy")
 
+import make_profiles as mp  # noqa: E402
 import train as tr  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -133,21 +134,152 @@ def test_evaluate_leaves_history_out_and_averages_users():
     assert result["ndcg"].tolist() == pytest.approx([1.0, (1 + ndcg2_user1) / 2])
 
 
-# ---------------------------------------------------------------- a whole run on the CPU
+# ---------------------------------------------------------------- our data layout (step 5-2)
+
+class Ours:
+    """A domain folder in our layout: prep/v1, profile/v1_toy and its embeddings emb/enc, with the records
+    chained as the pipeline writes them. Same toy graph as write_author_data, plus one valid item per user."""
+
+    def __init__(self, root: Path):
+        self.domain = root / "toy"
+        self.prep = self.domain / "prep" / "v1"
+        self.profile = self.domain / "profile" / "v1_toy"
+        self.emb = self.profile / "emb" / "enc"
+        self.prep.mkdir(parents=True)
+        self.emb.mkdir(parents=True)
+        split = {"train": [[u] + [(u + k) % N_ITEMS for k in range(3)] for u in range(N_USERS)],
+                 "valid": [[u, (u + 3) % N_ITEMS] for u in range(N_USERS)],
+                 "test": [[u, (u + 4) % N_ITEMS] for u in range(N_USERS)]}
+        for name, rows in split.items():
+            (self.prep / f"{name}.txt").write_text("".join(" ".join(map(str, r)) + "\n" for r in rows))
+        kg = [(i, i % 3, N_ITEMS + i % N_ENTITIES) for i in range(N_ITEMS)]
+        kg += [(i, (i + 1) % 3, N_ITEMS + (i + 2) % N_ENTITIES) for i in range(N_ITEMS)]
+        self.write_kg(kg)
+        self.write_prep_meta(n_relations=3)
+        for name, first, count in (("user", 0, N_USERS), ("item", 0, N_ITEMS), ("aux", N_ITEMS, N_ENTITIES)):
+            self.write_npz(name, range(first, first + count))
+        self.chain()
+
+    def write_kg(self, rows):
+        (self.prep / "kg.csv").write_text("head,relation,tail\n" + "".join(f"{h},{r},{t}\n" for h, r, t in rows))
+
+    def write_prep_meta(self, **changes):
+        meta = {"domain": "toy", "version": "v1", "n_users": N_USERS, "n_items": N_ITEMS, "n_aux": N_ENTITIES,
+                "n_relations": 3, **changes}
+        (self.prep / "meta.json").write_text(json.dumps(meta))
+
+    def write_npz(self, name, ids, dim=DIM):
+        ids = [str(i) for i in reversed(list(ids))]                    # rows not in id order
+        vectors = np.array([[float(i)] * dim for i in map(int, ids)], dtype=np.float32)
+        np.savez(self.emb / f"{name}_embeddings.npz", ids=np.array(ids), embeddings=vectors)
+
+    def chain(self):
+        """Record the hashes as the pipeline does: profile -> prep meta.json, embeddings -> profile meta.json."""
+        (self.profile / "meta.json").write_text(json.dumps(
+            {"domain": "toy", "prep_version": "v1", "prep_meta_sha256": mp.file_hash(self.prep / "meta.json")}))
+        self.write_emb_meta()
+
+    def write_emb_meta(self, **changes):
+        outputs = {f"{n}_embeddings.npz": mp.file_hash(self.emb / f"{n}_embeddings.npz") for n in ("item", "aux", "user")}
+        meta = {"status": "done", "inputs": {"meta.json": mp.file_hash(self.profile / "meta.json")},
+                "outputs": outputs, **changes}
+        (self.emb / "meta.json").write_text(json.dumps(meta))
+
+    def inputs(self):
+        return tr.find_inputs(self.domain, "v1_toy", "enc")
+
+    def args(self, config: Path, *extra) -> list:
+        return [str(self.domain), "--profile", "v1_toy", "--embedding", "enc", "--config", str(config),
+                "--device", "cpu", *extra]
+
 
 @pytest.fixture
-def run(tmp_path):
-    pytest.importorskip("torch_scatter")
-    pytest.importorskip("torch_geometric")
-    pytest.importorskip("tensorboard")
-    data = write_author_data(tmp_path / "data")
-    config = write_config(tmp_path / "toy.json", TOY)
+def ours(tmp_path) -> Ours:
+    return Ours(tmp_path)
 
-    def go(out="out", config=config):
-        code = tr.main(["--author-data", str(data), "--config", str(config), "--out", str(tmp_path / out),
-                        "--device", "cpu"])
-        return code, tmp_path / out
-    return go
+
+def test_load_data(ours):
+    hashes = tr.check_records(ours.inputs())
+    assert set(hashes) == {"prep/meta.json", "profile/meta.json", "emb/meta.json", "emb/item_embeddings.npz",
+                           "emb/aux_embeddings.npz", "emb/user_embeddings.npz"}
+    data = tr.load_data(ours.inputs(), "cpu")
+    assert data.counts == {"user_num": 6, "item_num": 8, "entity_num": 14, "node_num": 20, "relation_num": 7}
+    assert data.text_entity_emb[:, 0].tolist() == [float(i) for i in range(14)]   # items, then aux, in id order
+    assert data.ui_mat.shape == (6, 8) and data.kg_edges.shape == (32, 3)
+    (valid, valid_seen), (test, test_seen) = data.select_set, data.test_set
+    assert data.select_name == "valid"
+    assert (valid[0], valid_seen[0]) == ([3], [0, 1, 2])                # valid leaves out train items
+    assert (test[0], test_seen[0]) == ([4], [0, 1, 2, 3])               # test leaves out train and valid items
+
+
+@pytest.mark.parametrize("change, message", [
+    (lambda o: o.write_emb_meta(status="incomplete"), "임베딩이 완료되지 않았습니다"),
+    (lambda o: o.write_npz("aux", range(8, 14), dim=4), "aux_embeddings.npz이 임베딩 기록 이후 바뀌었습니다"),
+    (lambda o: (o.profile / "meta.json").write_text(json.dumps({"prep_version": "v1", "prep_meta_sha256": "x"})),
+     "임베딩이 지금의 프로필 meta.json으로 만든 것이 아닙니다"),
+    (lambda o: o.write_prep_meta(note="remade"), "프로필이 지금의 prep meta.json으로 만든 것이 아닙니다"),
+    (lambda o: (o.emb / "user_embeddings.npz").unlink(), "임베딩 파일이 없습니다"),
+])
+def test_record_mismatch(ours, change, message):
+    change(ours)
+    with pytest.raises(tr.TrackingError, match=message):
+        tr.check_records(ours.inputs())
+
+
+@pytest.mark.parametrize("change, message", [
+    (lambda o: o.write_npz("aux", range(0, 6)), "aux_embeddings.npz의 번호가 prep과 맞지 않습니다: 8부터 6개"),
+    (lambda o: o.write_npz("user", range(0, 5)), "user_embeddings.npz의 번호가 prep과 맞지 않습니다"),
+    (lambda o: o.write_npz("aux", range(8, 14), dim=4), "임베딩 차원이 서로 다릅니다"),
+    (lambda o: (o.prep / "test.txt").write_text("0 99\n"), "test.txt에 prep 개수"),
+    (lambda o: o.write_kg([(0, 0, 99)]), "kg.csv에 prep 개수"),
+    (lambda o: o.write_prep_meta(n_relations=4), "관계 번호가 prep의 관계 4개와 맞지 않습니다"),
+    (lambda o: o.write_prep_meta(n_aux=None), "n_users, n_items, n_aux, n_relations가 없습니다"),
+])
+def test_data_mismatch(ours, change, message):
+    change(ours)
+    ours.chain()                                                        # records consistent, data not
+    with pytest.raises(tr.TrackingError, match=message):
+        tr.load_data(ours.inputs(), "cpu")
+
+
+def test_mismatch_exit_3_before_anything_is_written(ours, tmp_path, capsys):
+    ours.write_emb_meta(status="incomplete")
+    assert tr.main(ours.args(write_config(tmp_path / "toy.json", TOY))) == 3
+    assert "추적 오류: 입력 기록이 서로 맞지 않습니다" in capsys.readouterr().out
+    assert not (ours.domain / "train").exists()
+
+
+@pytest.mark.parametrize("args, message", [
+    (lambda o, c: [str(o.domain), "--profile", "nope", "--embedding", "enc", "--config", c], "프로필 폴더가 없거나"),
+    (lambda o, c: [str(o.domain), "--profile", "v1_toy", "--embedding", "nope", "--config", c], "임베딩 폴더가 없거나"),
+    (lambda o, c: [str(o.domain), "--embedding", "enc", "--config", c], "--profile이 필요합니다"),
+    (lambda o, c: o.args(c, "--out", "x"), "--out은 --author-data에만"),
+    (lambda o, c: o.args(c, "--author-data", "x"), "함께 쓸 수 없습니다"),
+    (lambda o, c: ["--author-data", str(o.domain), "--config", c], "--out이 필요합니다"),
+])
+def test_command_line_errors_exit_2(ours, tmp_path, capsys, args, message):
+    config = str(write_config(tmp_path / "toy.json", TOY))
+    assert tr.main(args(ours, config) + ["--device", "cpu"]) == 2
+    assert message in capsys.readouterr().out
+
+
+def test_prep_version_folder_missing_exit_2(ours, tmp_path, capsys):
+    (ours.profile / "meta.json").write_text(json.dumps({"prep_version": "v9"}))
+    assert tr.main(ours.args(write_config(tmp_path / "toy.json", TOY))) == 2
+    assert "prep 폴더가 없거나" in capsys.readouterr().out
+
+
+def test_config_name_must_be_a_method_name(ours, tmp_path, capsys):
+    assert tr.main(ours.args(write_config(tmp_path / "Toy_1.json", TOY))) == 2
+    assert "설정 파일 이름" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------- whole runs on the CPU
+
+@pytest.fixture
+def gpu_packages():
+    for name in ("torch_scatter", "torch_geometric", "tensorboard"):
+        pytest.importorskip(name)
 
 
 def loss_lines(out: Path) -> list:
@@ -155,24 +287,43 @@ def loss_lines(out: Path) -> list:
             if "] rec_loss:" in line]
 
 
-def test_run_end_to_end(run):
-    code, out = run()
-    assert code == 0
+def eval_lines(out: Path, name: str) -> int:
+    return sum(" Epoch " in l and f" {name} recall [recall@2:" in l
+               for l in (out / "train.log").read_text(encoding="utf-8").splitlines())
+
+
+def test_our_run_end_to_end(gpu_packages, ours, tmp_path):
+    assert tr.main(ours.args(write_config(tmp_path / "toy.json", TOY))) == 0
+    [out] = list((ours.domain / "train").iterdir())                     # data/<domain>/train/<time>_<config>
+    assert out.name.endswith("_toy") and len(out.name) == len("20261130-120000_toy")
     assert sorted(p.name for p in out.iterdir()) == ["best.pth", "tensorboard", "train.log"]
     log = (out / "train.log").read_text(encoding="utf-8")
-    assert len(loss_lines(out)) == 3                                    # 3 epochs, evaluated after each
-    assert sum(" Epoch " in l and " select recall [recall@2:" in l for l in log.splitlines()) == 3
-    assert "Best Epoch" in log
-    assert "test recall [recall@2:" in log and "done: best epoch" in log
-    state = torch.load(out / "best.pth")
-    assert state["all_embed"].shape == (20, 8)                          # users + items + entities
+    assert len(loss_lines(out)) == 3 and eval_lines(out, "valid") == 3 and eval_lines(out, "test") == 0
+    assert "best epoch picked on valid" in log and "best valid recall [" in log and "best test recall [" in log
+    assert torch.load(out / "best.pth")["all_embed"].shape == (20, 8)   # users + items + aux
 
 
-def test_same_seed_same_losses(run):
+def test_same_seed_same_losses(gpu_packages, tmp_path):
     """The random draws (negatives, edge sampling, dropout, anchors) all come from the seeded generators."""
-    (code_a, out_a), (code_b, out_b) = run("a"), run("b")
-    assert code_a == code_b == 0
-    assert loss_lines(out_a) == loss_lines(out_b)
+    config = write_config(tmp_path / "toy.json", TOY)
+    outs = []
+    for name in ("a", "b"):
+        o = Ours(tmp_path / name)
+        assert tr.main(o.args(config)) == 0
+        outs.append(next((o.domain / "train").iterdir()))
+    assert loss_lines(outs[0]) == loss_lines(outs[1])
+
+
+def test_author_run_end_to_end(gpu_packages, tmp_path):
+    """--author-data (check only): the authors' format, the best epoch picked on test as they do."""
+    data = write_author_data(tmp_path / "data")
+    out = tmp_path / "out"
+    assert tr.main(["--author-data", str(data), "--config", str(write_config(tmp_path / "toy.json", TOY)),
+                    "--out", str(out), "--device", "cpu"]) == 0
+    assert sorted(p.name for p in out.iterdir()) == ["best.pth", "tensorboard", "train.log"]
+    log = (out / "train.log").read_text(encoding="utf-8")
+    assert len(loss_lines(out)) == 3 and eval_lines(out, "test") == 3
+    assert "best epoch picked on test" in log and "done: best epoch" in log
 
 
 def test_config_error_exit_2(tmp_path, capsys):
@@ -181,15 +332,15 @@ def test_config_error_exit_2(tmp_path, capsys):
     assert "설정 오류" in capsys.readouterr().out
 
 
-def test_missing_data_folder_exit_2(tmp_path, capsys):
+def test_missing_author_data_folder_exit_2(tmp_path, capsys):
     config = write_config(tmp_path / "c.json", TOY)
     assert tr.main(["--author-data", str(tmp_path / "nope"), "--config", str(config), "--out", str(tmp_path / "o"),
                     "--device", "cpu"]) == 2
     assert "데이터 폴더가 없습니다" in capsys.readouterr().out
 
 
-def test_cuda_missing_exit_2(tmp_path, monkeypatch, capsys):
+def test_cuda_missing_exit_2(ours, tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
-    config = write_config(tmp_path / "c.json", TOY)
-    assert tr.main(["--author-data", str(tmp_path), "--config", str(config), "--out", str(tmp_path / "o")]) == 2
+    args = ours.args(write_config(tmp_path / "toy.json", TOY))
+    assert tr.main(args[:-2]) == 2                                      # without --device cpu
     assert "CUDA를 쓸 수 없습니다" in capsys.readouterr().out
