@@ -1,4 +1,5 @@
-"""make_embeddings.py, implementation step 4-1: command line, config file, folders. No model is loaded."""
+"""make_embeddings.py: command line, config file, folders (step 4-1). No model is loaded and torch is not
+needed; the encoder is tested in test_make_embeddings_encode.py."""
 
 import json
 import subprocess
@@ -11,8 +12,9 @@ import make_embeddings as me
 
 ROOT = Path(__file__).resolve().parent.parent
 GOOD = {"model": "princeton-nlp/sup-simcse-roberta-large", "revision": "96d164d9950b72f4ce179cb1eb3414de0910953f",
+        "weights_file": "pytorch_model.bin",
         "weights_sha256": "b97bbd5aa01a5ab66f6e2d8bb96bb78aa01f81238787cfa9dc28b3f950f3da78",
-        "pooling": "pooler", "normalize": False, "max_length": 512, "dtype": "float32", "batch_size": 64,
+        "pooling": "cls", "normalize": False, "max_length": 512, "dtype": "float32", "batch_size": 64,
         "source": "llm"}
 
 
@@ -53,6 +55,8 @@ def test_settings_as_dict_keeps_key_order():
     ({**GOOD, "revision": "main"}, "커밋 해시 40자리"),
     ({**GOOD, "revision": GOOD["revision"].upper()}, "커밋 해시 40자리"),
     ({**GOOD, "weights_sha256": "b97bbd5a"}, "SHA-256 64자리"),
+    ({**GOOD, "weights_file": "weights.pt"}, ".bin 또는 .safetensors"),
+    ({**GOOD, "weights_file": "onnx/model.bin"}, "폴더 없이"),
     ({**GOOD, "pooling": "max"}, "pooler, cls, mean 중 하나"),
     ({**GOOD, "normalize": 0}, "bool"),
     ({**GOOD, "normalize": "false"}, "bool"),
