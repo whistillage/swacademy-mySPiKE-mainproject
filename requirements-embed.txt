@@ -1,0 +1,5 @@
+# make_embeddings.py (Step 4). Kept apart from requirements.txt so the profile stages and the tests do
+# not pull in torch. Install torch first in the build that fits the GPU (pytorch.org); used: 2.7.1+cu128.
+torch>=2.6                 # loads the .bin weights in weights-only mode
+transformers==5.24.1       # pinned: the code that turns tokens into vectors
+numpy>=2

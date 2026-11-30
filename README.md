@@ -10,7 +10,9 @@ mySPiKE/
 ├── validate_dataset.py     input validation for data team submissions   (Step 2)
 ├── preprocess.py           raw/ -> prep/<version>/                       (Step 2)
 ├── make_profiles.py        prep/<version>/ -> profile/<version>_<method>/ (Step 3)
+├── make_embeddings.py      profile/<ver>/llm/ -> profile/<ver>/emb/<encoder>/ (Step 4, in progress)
 ├── configs/profile/        one JSON file per profile method, e.g. qwen3-4b.json
+├── configs/embedding/      one JSON file per text encoder, e.g. simcse-roberta-large.json
 ├── prompts/                LLM prompts per domain, e.g. book.json (_sample.json: template)
 ├── tools/                  one-off helpers (e.g. author book data -> spec format)
 ├── tests/                  pytest
@@ -30,6 +32,7 @@ mySPiKE/
 
 - Python 3.10 이상. `validate_dataset.py`, `preprocess.py`와 `make_profiles.py`의 원시 프로필 단계는 **표준 라이브러리만** 사용한다 (별도 설치 없이 실행 가능).
 - `make_profiles.py`의 LLM 단계(`item_llm`, `aux_llm`, `user_llm`)는 `openai` 패키지(`requirements.txt`)와 llama.cpp 서버가 필요하다 (아래 「LLM 서버」).
+- `make_embeddings.py`는 `torch`, `transformers`, `numpy`가 필요하다 (`requirements-embed.txt`, 테스트에는 필요 없음). `torch`는 GPU에 맞는 빌드를 먼저 설치한다 (사용: 2.7.1+cu128, `transformers` 5.24.1).
 - 테스트: 가상환경을 만들고 `pip install -r requirements.txt` 후 `pytest`. LLM 단계 테스트는 가짜 서버를 쓰므로 실제 서버가 없어도 된다.
   ```bash
   python3 -m venv .venv && .venv/bin/pip install -r requirements.txt && .venv/bin/python -m pytest

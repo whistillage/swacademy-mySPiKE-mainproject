@@ -206,7 +206,7 @@ def test_missing_prep(tmp_path, monkeypatch):
 
 
 def test_unimplemented_stage(tmp_path):
-    run = make_run(make_domain(tmp_path), tmp_path / "qwen3-4b.json", stage="embed")
+    run = make_run(make_domain(tmp_path), tmp_path / "qwen3-4b.json", stage="all")
     with pytest.raises(ValueError, match="아직 구현되지 않은 단계"):
         mp.check_run(run)
 
@@ -223,7 +223,7 @@ def test_main_config_error_exit_code(tmp_path, capsys):
 def test_main_unimplemented_stage_exit_code(tmp_path, capsys):
     domain = make_domain(tmp_path)
     config = write_config(tmp_path / "qwen3-4b.json", GOOD)
-    assert mp.main([str(domain), "--prep", "v1", "--config", str(config), "--stage", "embed"]) == 2
+    assert mp.main([str(domain), "--prep", "v1", "--config", str(config), "--stage", "all"]) == 2
     assert "아직 구현되지 않은 단계" in capsys.readouterr().out
 
 
@@ -236,9 +236,10 @@ def test_main_runs_stage(tmp_path, monkeypatch):
     assert [r.out_dir for r in calls] == [domain / "profile" / "v1_qwen3-4b"]
 
 
-def test_unknown_stage_rejected_by_argparse():
+@pytest.mark.parametrize("stage", ["items", "embed"])     # embed moved to make_embeddings.py
+def test_unknown_stage_rejected_by_argparse(stage):
     with pytest.raises(SystemExit):
-        mp.main(["data/x", "--prep", "v1", "--config", "c.json", "--stage", "items"])
+        mp.main(["data/x", "--prep", "v1", "--config", "c.json", "--stage", stage])
 
 
 # ---------------------------------------------------------------- prep input

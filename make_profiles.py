@@ -1,13 +1,14 @@
-"""Build profiles from a prep version: prep/<version>/ -> profile/<version>_<method>/ (LLM profile design v1.2).
+"""Build profiles from a prep version: prep/<version>/ -> profile/<version>_<method>/ (LLM profile design v1.3).
 
     python make_profiles.py data/<domain> --prep v1 --config configs/profile/<method>.json --stage <stage>
 
-    <stage> = item_raw | item_llm | aux_raw | aux_llm | user_raw | user_llm | embed | all
+    <stage> = item_raw | item_llm | aux_raw | aux_llm | user_raw | user_llm | all
 
 The command line takes only paths and the stage; every other setting lives in the config file
 (design chapter 9). The output folder name is <prep version>_<config file name> (design 8.1).
 
-Implemented stages: item_raw, item_llm, aux_raw, aux_llm, user_raw, user_llm (not yet: embed, all).
+Implemented stages: item_raw, item_llm, aux_raw, aux_llm, user_raw, user_llm (not yet: all). The text
+embeddings are a separate step, make_embeddings.py (embedding design).
 
 Output (design chapter 8), <kind> = item | aux | user:
     profile/<version>_<method>/raw/item_raw_profiles.jsonl   {"item_idx", "item_id", "text", "review_spans"} per line
@@ -45,7 +46,7 @@ from pathlib import Path
 
 # ---------------------------------------------------------------- stages
 
-STAGES = ("item_raw", "item_llm", "aux_raw", "aux_llm", "user_raw", "user_llm", "embed", "all")
+STAGES = ("item_raw", "item_llm", "aux_raw", "aux_llm", "user_raw", "user_llm", "all")
 
 # stage -> function(run). Filled in as stages are implemented.
 STAGE_RUNNERS = {}

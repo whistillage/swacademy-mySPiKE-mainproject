@@ -1,0 +1,11 @@
+{
+  "model": "princeton-nlp/sup-simcse-roberta-large",
+  "revision": "96d164d9950b72f4ce179cb1eb3414de0910953f",
+  "weights_sha256": "b97bbd5aa01a5ab66f6e2d8bb96bb78aa01f81238787cfa9dc28b3f950f3da78",
+  "pooling": "pooler",
+  "normalize": false,
+  "max_length": 512,
+  "dtype": "float32",
+  "batch_size": 64,
+  "source": "llm"
+}

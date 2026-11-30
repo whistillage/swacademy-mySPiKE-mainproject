@@ -1,0 +1,192 @@
+"""Embed LLM profiles: profile/<profile version>/llm/ -> profile/<profile version>/emb/<encoder>/
+(embedding design v1.0).
+
+    python make_embeddings.py data/<domain> --profile <profile version> --config configs/embedding/<encoder>.json
+
+    e.g. python make_embeddings.py data/book --profile v1_qwen3-4b --config configs/embedding/simcse-roberta-large.json
+
+The command line takes only paths; every other setting lives in the config file (design chapter 8).
+The output folder name is the config file name (design chapter 3, 7.1).
+
+Implementation step 4-1: the command line, the config file and the folders are checked; encoding and
+writing come in steps 4-2 and 4-3.
+
+Output (design chapter 7):
+    profile/<ver>/emb/<encoder>/item_embeddings.npz   ids: item_idx strings, embeddings: float32 [items, d]
+    profile/<ver>/emb/<encoder>/aux_embeddings.npz    ids: node_idx strings (item count + aux_idx)
+    profile/<ver>/emb/<encoder>/user_embeddings.npz   ids: user_idx strings
+    profile/<ver>/emb/<encoder>/meta.json             inputs, config, model, environment, stats
+    profile/<ver>/emb/<encoder>/embed.log             progress lines
+
+Needs torch and transformers (requirements-embed.txt). They are imported only to encode, so the checks
+and the tests run without them.
+"""
+
+import argparse
+import importlib.util
+import json
+import re
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+from make_profiles import METHOD_NAME, type_ok
+
+
+# ---------------------------------------------------------------- config file
+
+# Design chapter 8. Every key is required; unknown keys are an error, as in the profile config.
+CONFIG_KEYS = {
+    "model": str,             # Hugging Face model name
+    "revision": str,          # model repository commit to download, 40 hex digits (design 5.4)
+    "weights_sha256": str,    # SHA-256 of the weights file, checked before loading (design 5.4)
+    "pooling": str,           # how the token vectors become one vector (design 5.3)
+    "normalize": bool,        # L2-normalize the vectors; the authors' are not (design chapter 2)
+    "max_length": int,        # input tokens; longer texts are cut and counted (design 5.2)
+    "dtype": str,             # computation precision (design 5.5)
+    "batch_size": int,        # texts per forward pass; changes speed and memory only (design 5.5)
+    "source": str,            # which profiles to embed (design chapter 8)
+}
+POOLINGS = ("pooler", "cls", "mean")
+# Only the values implemented so far. Others would be added here, so the keys never have to be added later.
+DTYPES = ("float32",)        # fp16 changes the vectors slightly (cosine ~0.9999), design 5.5
+SOURCES = ("llm",)           # raw profiles need a cut rule first (improvements 4.1)
+HEX40 = re.compile(r"[0-9a-f]{40}")
+HEX64 = re.compile(r"[0-9a-f]{64}")
+PACKAGES = ("torch", "transformers")
+
+
+@dataclass(frozen=True)
+class Settings:
+    """Contents of configs/embedding/<encoder>.json."""
+    model: str
+    revision: str
+    weights_sha256: str
+    pooling: str
+    normalize: bool
+    max_length: int
+    dtype: str
+    batch_size: int
+    source: str
+
+    def as_dict(self) -> dict:
+        return {k: getattr(self, k) for k in CONFIG_KEYS}
+
+
+def load_settings(path: Path) -> Settings:
+    """Read and check a config file. Raises ValueError with a message for the user."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        raise ValueError(f"설정 파일이 없습니다: {path}") from None
+    except json.JSONDecodeError as e:
+        raise ValueError(f"설정 파일이 올바른 JSON이 아닙니다: {path} ({e})") from None
+    if not isinstance(data, dict):
+        raise ValueError(f"설정 파일은 JSON 객체여야 합니다: {path}")
+
+    unknown = sorted(set(data) - set(CONFIG_KEYS))
+    missing = [k for k in CONFIG_KEYS if k not in data]
+    if unknown:
+        raise ValueError(f"설정 파일에 알 수 없는 키가 있습니다: {', '.join(unknown)}")
+    if missing:
+        raise ValueError(f"설정 파일에 빠진 키가 있습니다: {', '.join(missing)}")
+    for key, typ in CONFIG_KEYS.items():
+        if not type_ok(data[key], typ):
+            raise ValueError(f"설정 키 {key}의 값은 {typ.__name__}이어야 합니다: {data[key]!r}")
+
+    if not data["model"].strip():
+        raise ValueError("설정 키 model의 값이 비어 있습니다")
+    if not HEX40.fullmatch(data["revision"]):
+        raise ValueError(f"설정 키 revision은 커밋 해시 40자리(소문자 16진수)여야 합니다: {data['revision']!r}")
+    if not HEX64.fullmatch(data["weights_sha256"]):
+        raise ValueError(f"설정 키 weights_sha256은 SHA-256 64자리(소문자 16진수)여야 합니다: "
+                         f"{data['weights_sha256']!r}")
+    for key, allowed in (("pooling", POOLINGS), ("dtype", DTYPES), ("source", SOURCES)):
+        if data[key] not in allowed:
+            raise ValueError(f"설정 키 {key}의 값은 {', '.join(allowed)} 중 하나여야 합니다: {data[key]!r}")
+    for key in ("max_length", "batch_size"):
+        if data[key] < 1:
+            raise ValueError(f"설정 키 {key}의 값은 1 이상이어야 합니다: {data[key]}")
+    return Settings(**data)
+
+
+# ---------------------------------------------------------------- run
+
+class TrackingError(Exception):
+    """The profile or the embedding folder does not match what was recorded (exit code 3)."""
+
+
+# The embedding run, function(run). Filled in at implementation step 4-3.
+RUNNER = None
+
+
+@dataclass(frozen=True)
+class Run:
+    """One invocation: which profile version to read, where to write, with which settings."""
+    domain_dir: Path
+    profile_version: str
+    config_path: Path
+    settings: Settings
+
+    @property
+    def method(self) -> str:
+        return self.config_path.stem
+
+    @property
+    def profile_dir(self) -> Path:
+        return self.domain_dir / "profile" / self.profile_version
+
+    @property
+    def out_dir(self) -> Path:
+        return self.profile_dir / "emb" / self.method
+
+
+def check_run(run: Run):
+    """Checks that need neither the profiles nor the model. Raises ValueError."""
+    if run.config_path.suffix != ".json":
+        raise ValueError(f"설정 파일은 .json이어야 합니다: {run.config_path}")
+    if not METHOD_NAME.fullmatch(run.method):
+        raise ValueError(f"설정 파일 이름은 영어 소문자, 숫자, '-'만 쓸 수 있습니다: {run.config_path.name}")
+    if not (run.profile_dir / "meta.json").is_file():
+        raise ValueError(f"프로필 폴더가 없거나 meta.json이 없습니다: {run.profile_dir}")
+    missing = [name for name in PACKAGES if importlib.util.find_spec(name) is None]
+    if missing:
+        raise ValueError(f"패키지가 없습니다: {', '.join(missing)} (pip install -r requirements-embed.txt)")
+    if RUNNER is None:
+        raise ValueError("임베딩 실행은 아직 구현되지 않았습니다 (임베딩 설계서 11장, 구현 스텝 4-3)")
+
+
+# ---------------------------------------------------------------- driver
+
+def parse_args(argv=None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        description="SPiKE text embeddings: data/<domain>/profile/<ver>/llm -> data/<domain>/profile/<ver>/emb/<encoder>")
+    p.add_argument("domain_dir", type=Path, help="domain folder, e.g. data/book")
+    p.add_argument("--profile", required=True, help="profile version to read, e.g. v1_qwen3-4b")
+    p.add_argument("--config", required=True, type=Path, help="configs/embedding/<encoder>.json")
+    return p.parse_args(argv)
+
+
+def main(argv=None) -> int:
+    """Exit codes (design chapter 3): 0 success, 2 config error (config file or name, missing package,
+    weights hash mismatch), 3 tracking error (profile stages not done or changed, existing embeddings
+    that no longer match)."""
+    a = parse_args(argv)
+    try:
+        run = Run(domain_dir=a.domain_dir, profile_version=a.profile, config_path=a.config,
+                  settings=load_settings(a.config))
+        check_run(run)
+    except ValueError as e:
+        print(f"설정 오류: {e}")
+        return 2
+    try:
+        RUNNER(run)
+    except TrackingError as e:
+        print(f"추적 오류: {e}")
+        return 3
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
