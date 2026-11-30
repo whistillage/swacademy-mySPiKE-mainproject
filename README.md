@@ -129,4 +129,5 @@ python tools/make_noisy_book.py data/book/raw data/book_noisy
 | SPiKE_데이터_전처리_구현_결과_보고서 | 검증·전처리 구현과 확인 결과 |
 | SPiKE_LLM_프로필_설계서 | Step 3 원시·LLM 프로필 설계 |
 | SPiKE_임베딩_설계서 | Step 4 프로필 텍스트 임베딩 설계와 book 실행 결과 |
+| SPiKE_학습_설계서 | Step 5 학습 설계: 저자 코드 가져오기, 우리 데이터 연결, valid로 모델 고르기 (초안) |
 | SPiKE_개선_사항 | 추후 과제, 알려진 한계, 구축팀 데이터 개선 요청 (계속 갱신) |
