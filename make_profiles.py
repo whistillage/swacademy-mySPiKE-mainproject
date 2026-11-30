@@ -177,11 +177,15 @@ def load_settings(path: Path) -> Settings:
 
 PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
 PROMPT_KINDS = ("item", "aux", "user")   # design 7.1: {"item": ..., "aux": ..., "user": ...}
+AUX_ITEMS_WORD = "aux_items_word"        # generalization design 4.1: optional, the word for items in the aux head
+DEFAULT_AUX_ITEMS_WORD = "works"         # the authors' word, used when the domain file has none
 
 
 def load_prompts(domain: str, prompts_dir: Path | None = None) -> dict:
     """Design 7.1: prompts/<domain>.json, picked by the domain folder name. There is no default prompt,
     so a missing file is a config error. Texts are used exactly as written (nothing is stripped).
+    Generalization design 4.1: the file may also hold aux_items_word, one line without outer spaces.
+    Returns the three prompts, plus aux_items_word when the file has it.
     Raises ValueError with a message for the user."""
     path = (prompts_dir or PROMPTS_DIR) / f"{domain}.json"
     try:
@@ -194,7 +198,7 @@ def load_prompts(domain: str, prompts_dir: Path | None = None) -> dict:
     if not isinstance(data, dict):
         raise ValueError(f"프롬프트 파일은 JSON 객체여야 합니다: {path}")
 
-    unknown = sorted(set(data) - set(PROMPT_KINDS))
+    unknown = sorted(set(data) - set(PROMPT_KINDS) - {AUX_ITEMS_WORD})
     missing = [k for k in PROMPT_KINDS if k not in data]
     if unknown:
         raise ValueError(f"프롬프트 파일에 알 수 없는 키가 있습니다: {', '.join(unknown)} ({path})")
@@ -203,7 +207,16 @@ def load_prompts(domain: str, prompts_dir: Path | None = None) -> dict:
     for kind in PROMPT_KINDS:
         if not isinstance(data[kind], str) or not data[kind].strip():
             raise ValueError(f"프롬프트 {kind}는 비어 있지 않은 문자열이어야 합니다 ({path})")
-    return {k: data[k] for k in PROMPT_KINDS}
+    if AUX_ITEMS_WORD in data:
+        word = data[AUX_ITEMS_WORD]
+        if not isinstance(word, str) or not word or word != word.strip() or word.splitlines() != [word]:
+            raise ValueError(f"{AUX_ITEMS_WORD}는 앞뒤 공백 없는 한 줄의 비어 있지 않은 문자열이어야 합니다 ({path})")
+    return {k: data[k] for k in (*PROMPT_KINDS, AUX_ITEMS_WORD) if k in data}
+
+
+def aux_items_word(prompts: dict) -> str:
+    """Generalization design 4.1: the domain file's word for items in the aux head, or the authors' "works"."""
+    return prompts.get(AUX_ITEMS_WORD, DEFAULT_AUX_ITEMS_WORD)
 
 
 # ---------------------------------------------------------------- prep input
@@ -456,10 +469,10 @@ def build_item_raw_profiles(prep: Prep, seed: int, review_cap: int, with_spans: 
 
 # ---------------------------------------------------------------- aux raw profiles
 
-def aux_head(prep: Prep, aux: int) -> str:
-    """Design 5.2: the author's head sentence. Kept as it is for every domain for now; "works" fits books
-    best (improvements 4.9)."""
-    return f"Entity name {quote(prep.aux_names[aux])} is associated with the following works:"
+def aux_head(prep: Prep, aux: int, items_word: str = DEFAULT_AUX_ITEMS_WORD) -> str:
+    """Design 5.2: the author's head sentence. items_word comes from the domain file (generalization
+    design 4.1); its default "works" keeps the authors' sentence."""
+    return f"Entity name {quote(prep.aux_names[aux])} is associated with the following {items_word}:"
 
 
 def aux_edges(prep: Prep) -> tuple:
@@ -483,10 +496,11 @@ def aux_edges(prep: Prep) -> tuple:
 
 
 def aux_raw_profile(prep: Prep, aux: int, links: dict, forward: list, reverse: list, item_profiles: list,
-                    seed: int, item_cap: int) -> str:
+                    seed: int, item_cap: int, items_word: str = DEFAULT_AUX_ITEMS_WORD) -> str:
     """Design 5.2 / 5.3: one aux's raw profile.
 
-    - the head sentence, then one line per picked item: "- " + the reverse sentences of every relation
+    - the head sentence (with items_word, generalization design 4.1), then one line per picked item:
+      "- " + the reverse sentences of every relation
       linking that item to this aux (rel_idx order) + " " + the item's LLM profile, used as it is
     - items: the distinct items pointing to this aux, sorted by item_id; at most item_cap of them, picked
       with the aux's own generator (design 4.3)
@@ -497,7 +511,7 @@ def aux_raw_profile(prep: Prep, aux: int, links: dict, forward: list, reverse: l
     if not candidates:
         # every aux is the tail of an item -> aux triple (spec required condition 2, preprocessing 5.4)
         raise PrepError(f"aux {prep.aux_ids[aux]}: 연결된 아이템이 없어 프로필을 만들 수 없습니다")
-    lines = [aux_head(prep, aux)]
+    lines = [aux_head(prep, aux, items_word)]
     for item in pick(candidates, item_cap, entity_rng(seed, "aux", prep.aux_ids[aux])):
         sentences = reverse_sentences(prep, node, [(item, rel) for rel in links[item]])
         lines.append("- " + " ".join(sentences) + " " + item_profiles[item])
@@ -507,10 +521,11 @@ def aux_raw_profile(prep: Prep, aux: int, links: dict, forward: list, reverse: l
     return "\n".join(lines)
 
 
-def build_aux_raw_profiles(prep: Prep, item_profiles: list, seed: int, item_cap: int) -> list:
+def build_aux_raw_profiles(prep: Prep, item_profiles: list, seed: int, item_cap: int,
+                           items_word: str = DEFAULT_AUX_ITEMS_WORD) -> list:
     """Aux raw profile texts indexed by aux_idx. item_profiles: the item LLM profile texts by item_idx."""
     links, forward, reverse = aux_edges(prep)
-    return [aux_raw_profile(prep, a, links[a], forward[a], reverse[a], item_profiles, seed, item_cap)
+    return [aux_raw_profile(prep, a, links[a], forward[a], reverse[a], item_profiles, seed, item_cap, items_word)
             for a in range(len(prep.aux_names))]
 
 
@@ -945,11 +960,26 @@ def save_meta(run: "Run", meta: dict):
     write_atomic(run.out_dir / "meta.json", json.dumps(meta, ensure_ascii=False, indent=2) + "\n")
 
 
-def stage_differences(record: dict, config: dict, inputs=None, prompt=None, retried=True) -> list:
+DOMAIN_FILE_DEFAULTS = {AUX_ITEMS_WORD: DEFAULT_AUX_ITEMS_WORD}
+
+
+def shown_domain_value(values: dict, key: str) -> str:
+    return repr(values[key]) if key in values else f"{DOMAIN_FILE_DEFAULTS[key]!r} (기본값)"
+
+
+def stage_differences(record: dict, config: dict, inputs=None, prompt=None, retried=True, domain_file=None) -> list:
     """What differs between a stage record and the current run: config keys of the stage, input hashes,
-    the prompt (LLM stages). inputs / prompt None: not compared. retried False: no success of the stage
-    came from a content retry, so RETRY_KEYS are not compared."""
+    the prompt (LLM stages), domain file values (aux_raw: generalization design 4.1; a value left at its
+    default is not recorded, so a record without it means the default). inputs / prompt / domain_file None:
+    not compared. retried False: no success of the stage came from a content retry, so RETRY_KEYS are not
+    compared."""
     problems = []
+    if domain_file is not None:
+        recorded = record.get("domain_file", {})
+        for key in sorted(set(domain_file) | set(recorded)):
+            if recorded.get(key) != domain_file.get(key):
+                problems.append(f"도메인 파일 {key}: 기록 {shown_domain_value(recorded, key)}, "
+                                f"지금 {shown_domain_value(domain_file, key)}")
     keys = set(config) | set(record.get("config", {}))
     if not retried:
         keys -= set(RETRY_KEYS)
@@ -965,12 +995,12 @@ def stage_differences(record: dict, config: dict, inputs=None, prompt=None, retr
 
 
 def check_finished_stage(stage: str, record, config: dict, inputs: dict, output: Path, prompt=None,
-                         retried=True):
+                         retried=True, domain_file=None):
     """Design chapter 10: a finished stage is skipped only if it still matches what it was made from."""
     if not record or record.get("status") != "done":
         raise TrackingError(f"{output}이 있지만 meta.json에 {stage} 완료 기록이 없습니다 "
                             f"(실행이 중간에 끊긴 것으로 보입니다). 파일을 지우고 다시 실행하세요")
-    problems = stage_differences(record, config, inputs, prompt, retried)
+    problems = stage_differences(record, config, inputs, prompt, retried, domain_file)
     if record.get("output") != file_hash(output):
         problems.append(f"출력 파일 {output.name}이 기록 이후 바뀌었습니다")
     if problems:
@@ -1060,10 +1090,11 @@ def aux_raw_stats(links: list, forward: list, reverse: list, texts: list, item_c
     }
 
 
-def run_raw_from_item_llm(run: "Run", stage: str, output_file: Path, prep_inputs: tuple, build):
+def run_raw_from_item_llm(run: "Run", stage: str, output_file: Path, prep_inputs: tuple, build, domain_file=None):
     """aux_raw / user_raw: prep + llm/item_llm_profiles.jsonl -> one raw profile file, recorded in meta.json.
     item_llm must be done (design 3, completeness rule). build(prep, item_profiles) returns the file's
-    lines (dicts), the stats and the finish message."""
+    lines (dicts), the stats and the finish message. domain_file: the domain file values the stage uses
+    that are not at their defaults (aux_raw, generalization design 4.1); recorded only when not empty."""
     output = run.out_dir / output_file
     log = Log(run.out_dir / "profile.log", stage)
     meta = open_meta(run)
@@ -1074,12 +1105,14 @@ def run_raw_from_item_llm(run: "Run", stage: str, output_file: Path, prep_inputs
     inputs[ITEM_LLM_FILE.as_posix()] = item_llm_hash
 
     if output.exists():
-        check_finished_stage(stage, meta["stages"].get(stage), config, inputs, output)
+        check_finished_stage(stage, meta["stages"].get(stage), config, inputs, output, domain_file=domain_file)
         log(f"이미 완료되어 건너뜁니다: {output}")
         return
 
     record = {"status": "incomplete", "started": now(), "finished": None, "config": config, "inputs": inputs,
               "env": git_info()}
+    if domain_file:
+        record["domain_file"] = domain_file
     meta["stages"][stage] = record
     save_meta(run, meta)
     log(f"시작: {run.prep_dir} + {item_llm} -> {output}")
@@ -1093,18 +1126,23 @@ def run_raw_from_item_llm(run: "Run", stage: str, output_file: Path, prep_inputs
 
 
 def run_aux_raw(run: "Run"):
-    """Stage aux_raw: prep + llm/item_llm_profiles.jsonl -> raw/aux_raw_profiles.jsonl (design 5.2, 5.3)."""
+    """Stage aux_raw: prep + llm/item_llm_profiles.jsonl -> raw/aux_raw_profiles.jsonl (design 5.2, 5.3).
+    The head sentence takes aux_items_word from the domain file (generalization design 4.1)."""
+    word = aux_items_word(load_prompts(run.domain_dir.name))
+    domain_file = {} if word == DEFAULT_AUX_ITEMS_WORD else {AUX_ITEMS_WORD: word}
+
     def build(prep: Prep, item_profiles: list):
         links, forward, reverse = aux_edges(prep)
         cap = run.settings.aux_item_cap
-        texts = [aux_raw_profile(prep, a, links[a], forward[a], reverse[a], item_profiles, run.settings.seed, cap)
+        texts = [aux_raw_profile(prep, a, links[a], forward[a], reverse[a], item_profiles, run.settings.seed, cap,
+                                 word)
                  for a in range(len(prep.aux_names))]
         stats = aux_raw_stats(links, forward, reverse, texts, cap)
         rows = [{"aux_idx": a, "aux_id": prep.aux_ids[a], "text": t} for a, t in enumerate(texts)]
         return rows, stats, (f"완료: {len(texts):,}개, 연결 아이템이 {cap}개를 넘어 무작위로 고른 aux "
                              f"{stats['aux_sampled']:,}개, 단어 수 중앙값 {stats['words']['median']:,} / "
                              f"최대 {stats['words']['max']:,}")
-    run_raw_from_item_llm(run, "aux_raw", AUX_RAW_FILE, AUX_RAW_INPUTS, build)
+    run_raw_from_item_llm(run, "aux_raw", AUX_RAW_FILE, AUX_RAW_INPUTS, build, domain_file)
 
 
 def user_raw_stats(pairs: list, profiles: list, item_cap: int) -> dict:
@@ -1439,6 +1477,7 @@ def check_run(run: Run):
             import openai  # noqa: F401
         except ImportError:
             raise ValueError("LLM 단계에는 openai 패키지가 필요합니다: pip install -r requirements.txt") from None
+    if run.stage in LLM_STAGES or run.stage == "aux_raw":   # aux_raw reads aux_items_word (generalization 4.1)
         load_prompts(run.domain_dir.name)
 
 

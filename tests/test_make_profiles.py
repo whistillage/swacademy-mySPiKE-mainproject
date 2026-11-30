@@ -131,6 +131,7 @@ def test_repo_book_prompts_load():
     p = mp.load_prompts("book")
     assert list(p) == ["item", "aux", "user"]
     assert "150 words" in p["item"] and "150 words" in p["aux"] and "100 words" in p["user"]
+    assert mp.aux_items_word(p) == "works"   # no aux_items_word in book.json: the authors' word
 
 
 def test_book_prompts_are_the_authors_text_as_is():
@@ -148,14 +149,30 @@ def test_book_prompts_match_author_run_llm():
 
 def test_sample_prompts_have_placeholders():
     s = mp.load_prompts("_sample")
-    assert all("<DOMAIN" in text for text in s.values())
+    assert list(s) == ["item", "aux", "user", "aux_items_word"]
+    assert all("<DOMAIN" in s[kind] for kind in mp.PROMPT_KINDS)
+    assert s["aux_items_word"].startswith("<ITEMS") and "Optional" in s["aux_items_word"]
+
+
+def test_aux_items_word_loaded(tmp_path):
+    write_config(tmp_path / "toy.json", {**GOOD_PROMPTS, "aux_items_word": "dining products"})
+    p = mp.load_prompts("toy", tmp_path)
+    assert p == {**GOOD_PROMPTS, "aux_items_word": "dining products"}
+    assert mp.aux_items_word(p) == "dining products"
+    assert mp.aux_items_word(GOOD_PROMPTS) == "works"
 
 
 @pytest.mark.parametrize("data, message", [
     ({**GOOD_PROMPTS, "entity": "E"}, "알 수 없는 키"),
     ({"item": "I", "aux": "A"}, "빠진 키"),
+    ({"item": "I", "aux": "A", "aux_items_word": "products"}, "빠진 키"),
     ({**GOOD_PROMPTS, "user": 3}, "비어 있지 않은 문자열"),
     ({**GOOD_PROMPTS, "aux": "  \n"}, "비어 있지 않은 문자열"),
+    ({**GOOD_PROMPTS, "aux_items_word": ""}, "aux_items_word는"),
+    ({**GOOD_PROMPTS, "aux_items_word": " products"}, "aux_items_word는"),
+    ({**GOOD_PROMPTS, "aux_items_word": "products\n"}, "aux_items_word는"),
+    ({**GOOD_PROMPTS, "aux_items_word": "pro\nducts"}, "aux_items_word는"),
+    ({**GOOD_PROMPTS, "aux_items_word": ["products"]}, "aux_items_word는"),
     (["I", "A", "U"], "JSON 객체"),
     ("{not json", "올바른 JSON"),
 ])
@@ -588,6 +605,14 @@ def test_build_aux_raw_profiles(toy_prep):
     ]
 
 
+def test_aux_items_word_changes_only_the_head_word(toy_prep):
+    p = mp.load_prep(toy_prep)
+    works = mp.build_aux_raw_profiles(p, ["P1", "P2", "P3", "P4"], 2020, 5)
+    products = mp.build_aux_raw_profiles(p, ["P1", "P2", "P3", "P4"], 2020, 5, items_word="products")
+    assert products[0].splitlines()[0] == "Entity name 'Author One' is associated with the following products:"
+    assert products == [t.replace("following works:", "following products:") for t in works]
+
+
 def test_aux_edges(toy_prep):
     p = mp.load_prep(toy_prep)
     links, forward, reverse = mp.aux_edges(p)
@@ -732,9 +757,12 @@ def run_cli(domain: Path, config: Path, stage="item_raw") -> int:
 
 
 @pytest.fixture
-def toy_run(toy_prep, tmp_path):
-    """(domain folder, config path, profile folder) for a CLI run on the toy prep."""
+def toy_run(toy_prep, tmp_path, monkeypatch):
+    """(domain folder, config path, profile folder) for a CLI run on the toy prep. The toy domain's
+    domain file (prompts/toy.json, read by aux_raw) lives in tmp_path / "prompts"."""
     config = write_config(tmp_path / "configs" / "qwen3-4b.json", GOOD)
+    write_config(tmp_path / "prompts" / "toy.json", GOOD_PROMPTS)
+    monkeypatch.setattr(mp, "PROMPTS_DIR", tmp_path / "prompts")
     domain = toy_prep.parent.parent
     return domain, config, domain / "profile" / "v1_qwen3-4b"
 
@@ -892,6 +920,7 @@ def test_aux_raw_cli_writes_profiles_and_meta(item_llm_done, capsys):
     rec = read_meta(out)["stages"]["aux_raw"]
     assert rec["status"] == "done" and rec["count"] == 2 and rec["started"] and rec["finished"]
     assert rec["config"] == {"seed": 2020, "aux_item_cap": 5}
+    assert "domain_file" not in rec   # no aux_items_word: the default is not recorded
     assert sorted(rec["inputs"]) == sorted([f"prep/v1/{n}" for n in mp.AUX_RAW_INPUTS] + ["llm/item_llm_profiles.jsonl"])
     assert rec["inputs"]["llm/item_llm_profiles.jsonl"] == mp.file_hash(out / "llm" / "item_llm_profiles.jsonl")
     assert rec["output"] == mp.file_hash(out / "raw" / "aux_raw_profiles.jsonl")
@@ -967,6 +996,71 @@ def test_aux_raw_deleted_output_is_rebuilt_identically(item_llm_done):
     (out / "raw" / "aux_raw_profiles.jsonl").unlink()
     assert run_cli(domain, config, "aux_raw") == 0
     assert (out / "raw" / "aux_raw_profiles.jsonl").read_bytes() == first
+
+
+def write_domain_file(tmp_path: Path, **extra):
+    """The toy domain file of toy_run, with extra keys."""
+    write_config(tmp_path / "prompts" / "toy.json", {**GOOD_PROMPTS, **extra})
+
+
+def test_aux_raw_uses_and_records_aux_items_word(item_llm_done, tmp_path):
+    domain, config, out = item_llm_done
+    write_domain_file(tmp_path, aux_items_word="products")
+    assert run_cli(domain, config, "aux_raw") == 0
+    expected = mp.build_aux_raw_profiles(mp.load_prep(domain / "prep" / "v1"), ITEM_LLM_TEXTS, 2020, 5, "products")
+    assert [row["text"] for row in aux_rows(out)] == expected
+    assert expected[0].startswith("Entity name 'Author One' is associated with the following products:\n")
+    assert read_meta(out)["stages"]["aux_raw"]["domain_file"] == {"aux_items_word": "products"}
+
+
+def test_aux_raw_default_word_written_out_is_the_same_as_none(item_llm_done, tmp_path):
+    """Generalization design 4.1: "works" written out gives the same text and record as no key, so a
+    stage finished before the key existed (book) stays valid either way."""
+    domain, config, out = item_llm_done
+    assert run_cli(domain, config, "aux_raw") == 0
+    before = (out / "raw" / "aux_raw_profiles.jsonl").read_bytes(), read_meta(out)
+    write_domain_file(tmp_path, aux_items_word="works")
+    assert run_cli(domain, config, "aux_raw") == 0   # skipped: still matches the record
+    assert ((out / "raw" / "aux_raw_profiles.jsonl").read_bytes(), read_meta(out)) == before
+    (out / "raw" / "aux_raw_profiles.jsonl").unlink()
+    assert run_cli(domain, config, "aux_raw") == 0   # rebuilt with "works" written out
+    assert (out / "raw" / "aux_raw_profiles.jsonl").read_bytes() == before[0]
+    assert "domain_file" not in read_meta(out)["stages"]["aux_raw"]
+
+
+@pytest.mark.parametrize("recorded, now, message", [
+    ("products", "goods", "도메인 파일 aux_items_word: 기록 'products', 지금 'goods'"),
+    ("products", None, "도메인 파일 aux_items_word: 기록 'products', 지금 'works' (기본값)"),
+    (None, "products", "도메인 파일 aux_items_word: 기록 'works' (기본값), 지금 'products'"),
+])
+def test_aux_raw_changed_word_stops(item_llm_done, tmp_path, capsys, recorded, now, message):
+    domain, config, out = item_llm_done
+    write_domain_file(tmp_path, **({"aux_items_word": recorded} if recorded else {}))
+    assert run_cli(domain, config, "aux_raw") == 0
+    write_domain_file(tmp_path, **({"aux_items_word": now} if now else {}))
+    capsys.readouterr()
+    assert run_cli(domain, config, "aux_raw") == 3
+    assert message in capsys.readouterr().out
+
+
+def test_only_aux_raw_needs_the_domain_file(item_llm_done, tmp_path, capsys):
+    """item_raw and user_raw do not read the domain file. aux_raw stops like the LLM stages (exit 2)."""
+    domain, config, out = item_llm_done
+    (tmp_path / "prompts" / "toy.json").unlink()
+    assert run_cli(domain, config) == 0               # item_raw (already done: checked and skipped)
+    assert run_cli(domain, config, "user_raw") == 0
+    capsys.readouterr()
+    assert run_cli(domain, config, "aux_raw") == 2
+    assert "프롬프트 파일이 없습니다" in capsys.readouterr().out
+    assert not (out / "raw" / "aux_raw_profiles.jsonl").exists()
+
+
+def test_bad_aux_items_word_stops_aux_raw(item_llm_done, tmp_path, capsys):
+    domain, config, out = item_llm_done
+    write_domain_file(tmp_path, aux_items_word=" products")
+    assert run_cli(domain, config, "aux_raw") == 2
+    assert "aux_items_word는" in capsys.readouterr().out
+    assert not (out / "raw" / "aux_raw_profiles.jsonl").exists()
 
 
 # ---------------------------------------------------------------- user_raw stage
