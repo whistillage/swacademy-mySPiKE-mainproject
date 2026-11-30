@@ -11,8 +11,11 @@ mySPiKE/
 ├── preprocess.py           raw/ -> prep/<version>/                       (Step 2)
 ├── make_profiles.py        prep/<version>/ -> profile/<version>_<method>/ (Step 3)
 ├── make_embeddings.py      profile/<ver>/llm/ -> profile/<ver>/emb/<encoder>/ (Step 4)
+├── train.py                SPiKE training and evaluation (Step 5, in progress; from the authors' code, NOTICE.md)
+├── spike_model.py          the SPiKE model (from the authors' code, NOTICE.md)
 ├── configs/profile/        one JSON file per profile method, e.g. qwen3-4b.json
 ├── configs/embedding/      one JSON file per text encoder, e.g. simcse-roberta-large.json
+├── configs/train/          one JSON file per training setting, e.g. spike.json (the authors' values)
 ├── prompts/                LLM prompts per domain, e.g. book.json (_sample.json: template)
 ├── tools/                  one-off helpers (e.g. author book data -> spec format)
 ├── tests/                  pytest
@@ -31,9 +34,17 @@ mySPiKE/
 
 ## 환경
 
-- Python 3.10 이상. `validate_dataset.py`, `preprocess.py`와 `make_profiles.py`의 원시 프로필 단계는 **표준 라이브러리만** 사용한다 (별도 설치 없이 실행 가능).
-- `make_profiles.py`의 LLM 단계(`item_llm`, `aux_llm`, `user_llm`)는 `openai` 패키지(`requirements.txt`)와 llama.cpp 서버가 필요하다 (아래 「LLM 서버」).
-- `make_embeddings.py`는 `torch`, `transformers`, `numpy`가 필요하다 (`requirements-embed.txt`). 테스트에는 `numpy`만 있으면 되고(`requirements.txt`), `torch`가 없으면 인코더 테스트는 건너뛴다. `torch`는 GPU에 맞는 빌드를 먼저 설치한다 (사용: 2.7.1+cu128, `transformers` 5.24.1).
+Python 3.10 이상. 패키지 파일은 두 개다: `requirements.txt`(가벼운 것)와 `requirements-gpu.txt`(torch가 필요한 것). 파일 안에도 패키지마다 쓰는 스크립트를 적었다.
+
+| 실행하는 것 | 필요한 패키지 |
+|---|---|
+| `validate_dataset.py`, `preprocess.py`, `make_profiles.py`의 원시 프로필 단계(`item_raw`, `aux_raw`, `user_raw`), `tools/convert_book.py`, `tools/make_noisy_book.py` | 없음 (표준 라이브러리만) |
+| `make_profiles.py`의 LLM 단계(`item_llm`, `aux_llm`, `user_llm`) | `openai` (`requirements.txt`) + llama.cpp 서버 (아래 「LLM 서버」) |
+| `make_embeddings.py`, `tools/check_author_embeddings.py` | `torch`, `transformers`, `numpy` (`requirements-gpu.txt`) |
+| `train.py` | `torch`, `torch_geometric`, `torch_scatter`, `scipy`, `numpy`, `tensorboard` (`requirements-gpu.txt`) |
+| 테스트 (`pytest`) | `pytest`, `numpy` (`requirements.txt`). torch가 없으면 인코더·학습 테스트는 건너뛴다 |
+
+- `torch`는 GPU에 맞는 빌드를 먼저 설치한다 (사용: 2.7.1+cu128). `torch_scatter`는 그 torch·CUDA 버전용 휠을 PyG 휠 저장소(data.pyg.org/whl)에서 받는다 (사용: 2.1.2+pt27cu128).
 - 테스트: 가상환경을 만들고 `pip install -r requirements.txt` 후 `pytest`. LLM 단계 테스트는 가짜 서버를 쓰므로 실제 서버가 없어도 된다.
   ```bash
   python3 -m venv .venv && .venv/bin/pip install -r requirements.txt && .venv/bin/python -m pytest
@@ -110,6 +121,11 @@ python make_embeddings.py data/<domain> --profile v1_qwen3-4b --config configs/e
 
 # 우리 인코더가 저자 글에서 저자 벡터를 그대로 내는지 확인 (풀링 3가지를 비교, 읽기만 함)
 python tools/check_author_embeddings.py ../SPiKE/spike/datasets/kg/amazon-book_kg --config configs/embedding/simcse-roberta-large.json
+
+# 학습 (Step 5, 진행 중). 지금은 저자 데이터 형식만 읽는다: 저자 실행을 재현해 합친 코드를 확인하는 용도
+python train.py --author-data ../SPiKE/spike/datasets/kg/amazon-book_kg --config configs/train/spike.json --out <folder>
+#   출력: <folder>/train.log, best.pth, tensorboard/. 저자처럼 test로 best epoch를 고른다
+#   우리 데이터(prep·프로필·임베딩) 읽기와 valid로 고르기는 다음 스텝에서 더한다
 
 # 저자 book 데이터 -> 명세 형식 5개 파일 (data/book/raw/)
 python tools/convert_book.py ../SPiKE/spike/datasets/kg/amazon-book_kg data/book/raw

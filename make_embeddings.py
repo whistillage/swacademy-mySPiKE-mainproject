@@ -22,7 +22,7 @@ Output (design chapter 7):
     profile/<ver>/emb/<encoder>/meta.json             inputs, config, model, environment, stats
     profile/<ver>/emb/<encoder>/embed.log             progress lines
 
-Needs torch, transformers and numpy (requirements-embed.txt). They are imported only when used, so the
+Needs torch, transformers and numpy (requirements-gpu.txt). They are imported only when used, so the
 checks and most tests run without them.
 """
 
@@ -276,7 +276,7 @@ def check_run(run: Run):
         raise ValueError(f"프로필 폴더가 없거나 meta.json이 없습니다: {run.profile_dir}")
     missing = [name for name in PACKAGES if importlib.util.find_spec(name) is None]
     if missing:
-        raise ValueError(f"패키지가 없습니다: {', '.join(missing)} (pip install -r requirements-embed.txt)")
+        raise ValueError(f"패키지가 없습니다: {', '.join(missing)} (pip install -r requirements-gpu.txt)")
 
 
 # ---------------------------------------------------------------- the embedding run (design 4, 7, 9)

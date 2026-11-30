@@ -1,0 +1,15 @@
+# Packages that need torch, by script (Python 3.10+). Install requirements.txt as well.
+# Install torch first, in the build for your GPU (pytorch.org). Versions used for book on an RTX 5060 (CUDA 12.8).
+#
+# make_embeddings.py, tools/check_author_embeddings.py and train.py:
+torch>=2.6                 # used 2.7.1+cu128; 2.6+ reads the encoder's .bin weights in weights-only mode
+numpy>=2
+#
+# make_embeddings.py and tools/check_author_embeddings.py (text encoder):
+transformers==5.24.1
+#
+# train.py (SPiKE model and training):
+torch_geometric==2.6.1
+torch_scatter==2.1.2       # the wheel for your torch and CUDA from the PyG wheel index (data.pyg.org/whl); used 2.1.2+pt27cu128
+scipy==1.15.2
+tensorboard==2.19.0

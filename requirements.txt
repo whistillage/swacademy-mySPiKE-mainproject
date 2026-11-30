@@ -1,8 +1,13 @@
-# validate_dataset.py, preprocess.py, tools/convert_book.py and tools/make_noisy_book.py use only the
-# Python standard library (3.10+).
-# make_profiles.py: the raw-profile stages use only the standard library; the LLM stages need openai.
+# Packages by script (Python 3.10+). Scripts that need torch are in requirements-gpu.txt.
+#
+# Standard library only, nothing to install:
+#   validate_dataset.py, preprocess.py, tools/convert_book.py, tools/make_noisy_book.py,
+#   make_profiles.py --stage item_raw / aux_raw / user_raw
+#
+# make_profiles.py --stage item_llm / aux_llm / user_llm (with a running llama-server):
 openai>=3.60
-# make_embeddings.py writes .npz files with numpy; its encoder needs requirements-embed.txt (torch, transformers).
+#
+# Tests (pytest). numpy: the make_embeddings.py tests write and read .npz files.
+# Tests of the encoder and of train.py are skipped unless requirements-gpu.txt is installed too.
 numpy>=2
-# Test dependency:
 pytest>=8
