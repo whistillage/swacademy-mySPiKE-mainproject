@@ -13,16 +13,19 @@ mySPiKE/
 ├── make_embeddings.py      profile/<ver>/llm/ -> profile/<ver>/emb/<encoder>/ (Step 4)
 ├── train.py                prep + profile/<ver>/emb/<encoder>/ -> train/<run>/ (Step 5; from the authors' code, NOTICE.md)
 ├── spike_model.py          the SPiKE model (from the authors' code, NOTICE.md)
+├── run_pipeline.py         one command: raw/ -> prep -> profiles -> embeddings -> training (Step 6)
+├── try_prompts.py          try prompts/<domain>.json on a few entities -> prompt_trial/<time>/ (Step 6)
 ├── configs/profile/        one JSON file per profile method, e.g. qwen3-4b.json
 ├── configs/embedding/      one JSON file per text encoder, e.g. simcse-roberta-large.json
 ├── configs/train/          one JSON file per training setting, e.g. spike.json (the authors' values)
-├── prompts/                LLM prompts per domain, e.g. book.json (_sample.json: template)
+├── prompts/                domain files: LLM prompts per domain, e.g. book.json (_sample.json: template)
 ├── tools/                  one-off helpers (e.g. author book data -> spec format)
 ├── tests/                  pytest
 ├── docs/                   design documents (PDF)
 └── data/                   project data, not tracked by git
     └── <domain>/
-        ├── raw/            data team submission (5 files)
+        ├── raw/            data team submission (the 5 spec files only)
+        ├── DATA_CARD.md    notes from the data team, if any (outside raw/)
         ├── prep/<ver>/     preprocessing output
         ├── profile/<ver>_<method>/   profiles (Step 3) + embeddings (Step 4)
         │   ├── raw/        item_raw_profiles.jsonl ...
@@ -30,6 +33,7 @@ mySPiKE/
         │   ├── emb/<encoder>/  {item,aux,user}_embeddings.npz, meta.json, embed.log (Step 4)
         │   ├── meta.json   prep hash, per-stage config / inputs / stats
         │   └── profile.log
+        ├── prompt_trial/<YYYYMMDD-HHMMSS>/   prompt trials: trial.md, trial.jsonl, meta.json (Step 6)
         └── train/<YYYYMMDD-HHMMSS>_<config>/   one folder per training run (Step 5)
             └── meta.json, train.log, best.pth, tensorboard/
 ```
@@ -44,6 +48,8 @@ Python 3.10 이상. 패키지 파일은 두 개다: `requirements.txt`(가벼운
 | `make_profiles.py`의 LLM 단계(`item_llm`, `aux_llm`, `user_llm`) | `openai` (`requirements.txt`) + llama.cpp 서버 (아래 「LLM 서버」) |
 | `make_embeddings.py`, `tools/check_author_embeddings.py` | `torch`, `transformers`, `numpy` (`requirements-gpu.txt`) |
 | `train.py` | `torch`, `torch_geometric`, `torch_scatter`, `scipy`, `numpy`, `tensorboard` (`requirements-gpu.txt`) |
+| `run_pipeline.py` | 위 모두 (`requirements.txt` + `requirements-gpu.txt`). 시작 전에 8개 패키지를 한 번에 확인한다 |
+| `try_prompts.py` | `openai` + llama.cpp 서버 |
 | 테스트 (`pytest`) | `pytest`, `numpy` (`requirements.txt`). torch가 없으면 인코더·학습 테스트는 건너뛴다 |
 
 - `torch`는 GPU에 맞는 빌드를 먼저 설치한다 (사용: 2.7.1+cu128). `torch_scatter`는 그 torch·CUDA 버전용 휠을 PyG 휠 저장소(data.pyg.org/whl)에서 받는다 (사용: 2.1.2+pt27cu128).
@@ -73,6 +79,7 @@ LD_LIBRARY_PATH=. ./llama-server -m Qwen3-4B-Q4_K_M.gguf --alias Qwen3-4B --jinj
 - **`-c`는 `--parallel` × 설정의 `context_length` 이상.** 슬롯 4개 × 8192 = 32768. 슬롯당 문맥이 `context_length`보다 작으면 시작할 때 멈춘다. `--parallel`은 설정의 `concurrency`와 같게 둔다.
 - 서버 주소는 설정의 `base_url`(`http://localhost:8080/v1`). API 키는 설정의 `api_key_env`가 가리키는 환경변수(`LLAMA_API_KEY`)에서 읽고, 없으면 아무 값을 보낸다 (로컬 서버는 확인하지 않음).
 - book에서 GPU 메모리 약 7.2GB. LLM 세 단계(호출 46,751건)에 약 9시간 40분이 걸렸다 (아이템 8,475개 2시간 15분, aux 23,330개 3시간 20분, 사용자 14,946명 4시간 7분).
+- temperature 0, 같은 seed여도 결과는 실행마다 다르다. 같은 입력의 book 아이템 68개를 다시 만들었더니 글자까지 같은 것은 9개였다 (「개선 사항」 4.12절). 그래서 만든 프로필은 다시 만들지 않고 재사용한다.
 
 ## 텍스트 인코더
 
@@ -114,16 +121,71 @@ R@20이 저자 재실행보다 8.8% 낮다. 다만 아래처럼 조건이 달라
 - NDCG는 사용자당 정답이 적으면 낮게 나온다. 인기순 추천도 우리 분할에서 낮다 (N@20 0.0323 → 0.0292). 그래서 NDCG는 두 분할 사이에서 바로 비교하지 않는다.
 - 프로필 LLM의 영향과 리뷰 범위의 영향은 이 결과만으로 나눌 수 없다. 자세한 비교와 실행 기록은 「book 학습 결과 보고서」, 대조 실험(Step 7)은 「개선 사항」 5.6절.
 
+## 새 도메인 추가
+
+구축팀이 새 도메인 데이터를 주면 코드를 고치지 않고 아래 순서로 학습까지 돌린다 (「도메인 일반화 설계서」 3장).
+
+**새로 써야 하는 파일은 두 가지뿐이다.**
+
+| 파일 | 누가 | 내용 |
+|---|---|---|
+| `data/<domain>/raw/` 5개 파일 | 구축팀 | 「데이터 명세서」의 형식. 데이터 카드 같은 설명 파일은 `raw/` 밖 `data/<domain>/`에 둔다 |
+| `prompts/<domain>.json` | 도메인 담당자 (알고리즘 파트 검토) | `prompts/_sample.json`을 복사해 LLM 프롬프트 3개(`item`, `aux`, `user`)를 쓴다. 선택으로 `aux_items_word`(aux 원시 프로필 첫 줄 `... associated with the following <단어>:`의 단어, 기본 `works`) |
+
+- 도메인 이름(`<domain>`)은 영어 소문자, 숫자, `_`만 쓰고 `_`로 시작하지 않는다.
+- 데이터는 지금 영어만 지원한다. 리뷰나 아이템 이름의 10% 이상에 한글이 있으면 파이프라인이 시작 전에 멈춘다.
+
+**순서**
+
+```bash
+python preprocess.py data/<domain> --version v1      # 1. 검증과 전처리 (시험 생성에 prep이 필요)
+#                                                      2. prompts/<domain>.json 작성
+python try_prompts.py data/<domain> --prep v1        # 3. LLM 서버를 켜고 시험 생성 -> prompt_trial/<time>/trial.md를 읽고 고침
+python run_pipeline.py data/<domain>                 # 4. 프로필까지 만들고, 서버가 켜져 있어 종료 코드 6으로 멈춤
+python run_pipeline.py data/<domain>                 # 5. 서버를 끄고 같은 명령: 임베딩과 학습, 마지막에 결과 요약
+```
+
+**바꿀 수 있는 옵션** (기본값으로 돌리는 것이 원칙. 바꿀 때는 기존 설정 파일을 고치지 않고 새 이름의 파일을 만든다)
+
+| 옵션 | 기본값 | 바꾸는 때 | 방법 |
+|---|---|---|---|
+| aux 머리 문장 단어 | `works` | 아이템이 작품이 아닐 때 (상품, 가게 등) | `prompts/<domain>.json`의 `aux_items_word` |
+| 전처리 분할·필터 | 7:1:2, 사용자 최소 5건 | 도메인에 다른 기준이 필요할 때 | `preprocess.py`를 새 버전으로 직접 실행하고 `run_pipeline.py --prep <버전>` |
+| 프로필 설정 | `configs/profile/qwen3-4b.json` | 다른 LLM, 상한 실험 | `--profile-config` |
+| 인코더 | `configs/embedding/simcse-roberta-large.json` | 한국어 도메인 (아직 지원하지 않음) | `--embedding-config` |
+| 학습 설정 | `configs/train/spike.json` (저자 값) | Step 7에서 도메인에 맞게 조정한 값 | `--train-config` |
+| 학습 장치 | `cuda` | GPU가 없을 때 | `--device cpu` |
+
 ## 사용법
 
 ```bash
+# 한 명령 파이프라인: 준비 확인 -> 전처리 -> 프로필 -> LLM 서버 확인 -> 임베딩 -> 학습 -> 요약
+python run_pipeline.py data/<domain> [--prep v1] [--profile-config configs/profile/qwen3-4b.json] \
+    [--embedding-config configs/embedding/simcse-roberta-large.json] [--train-config configs/train/spike.json] [--device cuda]
+#   단계마다 아래 스크립트의 main()을 같은 인자로 부른다. 끝난 단계는 건너뛴다
+#     전처리: prep의 기록된 raw 해시가 지금 raw와 같으면 건너뜀 (다르면 종료 코드 3, 새 prep 버전으로)
+#     학습: 입력 해시와 설정이 같은 끝난 실행이 있으면 건너뜀
+#   LLM 서버가 켜져 있으면 임베딩 전에 멈춘다 (종료 코드 6). 서버를 끄고 같은 명령을 다시 실행한다
+#   종료 코드: 0 완료 / 2 준비 확인 실패 (아무것도 만들지 않음) / 3 prep이 다른 raw로 만든 것 / 6 서버가 켜져 있음
+#     / 그 밖: 멈춘 단계의 종료 코드 (출력에 단계 이름)
+
+# 프롬프트 시험 생성 (prep, prompts/<domain>.json, 실행 중인 llama-server가 필요)
+python try_prompts.py data/<domain> --prep v1 [--config configs/profile/qwen3-4b.json] [--n 10] [--seed 0]
+#   아이템·aux·사용자를 n개씩 무작위로 골라 본 실행과 같은 코드로 LLM 프로필을 만든다 (n 10이면 book에서 88번, 약 1분 40초)
+#   출력: data/<domain>/prompt_trial/<YYYYMMDD-HHMMSS>/ (trial.md 읽는 파일, trial.jsonl, meta.json). profile/에는 쓰지 않음
+#   종료 코드: 0 완료 / 2 설정 오류 / 3 prep 오류 / 5 서버 오류
+
+# 아래는 단계별로 따로 실행하는 방법이다 (run_pipeline.py가 이 명령들을 차례로 부른다)
+
 # 제출 데이터 검증 (에러가 있으면 종료 코드 1)
 python validate_dataset.py data/<domain>/raw [--json report.json]
 
 # 전처리 (내부에서 검증을 다시 실행, 에러가 있으면 중단)
 python preprocess.py data/<domain> --version v1
 
-# 프로필 생성 (현재 구현된 단계: item_raw, item_llm, aux_raw, aux_llm, user_raw, user_llm)
+# 프로필 생성: 여섯 단계를 한 번에 (끝난 단계는 건너뛰고, 성공하지 못한 첫 단계에서 그 종료 코드로 멈춤)
+python make_profiles.py data/<domain> --prep v1 --config configs/profile/qwen3-4b.json --stage all
+# 또는 단계별로 (item_raw -> item_llm -> aux_raw -> aux_llm, user_raw -> user_llm)
 python make_profiles.py data/<domain> --prep v1 --config configs/profile/qwen3-4b.json --stage item_raw
 python make_profiles.py data/<domain> --prep v1 --config configs/profile/qwen3-4b.json --stage item_llm
 python make_profiles.py data/<domain> --prep v1 --config configs/profile/qwen3-4b.json --stage aux_raw
@@ -131,7 +193,8 @@ python make_profiles.py data/<domain> --prep v1 --config configs/profile/qwen3-4
 python make_profiles.py data/<domain> --prep v1 --config configs/profile/qwen3-4b.json --stage user_raw
 python make_profiles.py data/<domain> --prep v1 --config configs/profile/qwen3-4b.json --stage user_llm
 #   출력: data/<domain>/profile/v1_qwen3-4b/  (폴더 이름 = <prep 버전>_<설정 파일 이름>)
-#   LLM 단계(item_llm, aux_llm, user_llm)는 prompts/<domain>.json과 실행 중인 llama-server가 필요하다
+#   LLM 단계(item_llm, aux_llm, user_llm)는 prompts/<domain>.json과 실행 중인 llama-server가 필요하다.
+#   aux_raw도 prompts/<domain>.json을 읽는다 (aux_items_word). 끝난 LLM 단계는 서버 없이 건너뛴다
 #   aux_raw와 user_raw는 item_llm이 끝나야 실행된다 (아이템 LLM 프로필을 넣으므로). aux와 user는 서로 독립
 #   같은 폴더에 make_profiles.py를 두 개 동시에 돌리지 않는다 (meta.json 기록이 서로 덮어써질 수 있음)
 #   종료 코드: 0 성공 / 2 설정 오류 / 3 prep·추적 오류 / 4 미완료 (일부 실패) / 5 서버 오류
@@ -178,5 +241,5 @@ python tools/make_noisy_book.py data/book/raw data/book_noisy
 | SPiKE_임베딩_설계서 | Step 4 프로필 텍스트 임베딩 설계와 book 실행 결과 |
 | SPiKE_학습_설계서 | Step 5 학습 설계와 book 결과: 저자 코드 가져오기, 우리 데이터 연결, valid로 모델 고르기, 저자 숫자와의 비교 |
 | SPiKE_book_학습_결과_보고서 | book 학습 실행의 기록 (Step 7 실험의 기준): 입력·설정·환경, 결과와 학습 곡선, 저자 결과와의 비교, 시간·메모리, 실행 간 차이 |
-| SPiKE_도메인_일반화_설계서 | Step 6 설계: 도메인마다 달라지는 것, 새 도메인 추가 절차, 한 명령 파이프라인, 프롬프트 시험 생성 (초안) |
+| SPiKE_도메인_일반화_설계서 | Step 6 설계와 결과: 도메인마다 달라지는 것, 새 도메인 추가 절차, 도메인 파일, 한 명령 파이프라인, 프롬프트 시험 생성 |
 | SPiKE_개선_사항 | 추후 과제, 알려진 한계, 구축팀 데이터 개선 요청 (계속 갱신) |
