@@ -74,6 +74,8 @@ CONFIG_KEYS = {
     "transient_retries": int,    # connection errors, timeouts, 5xx (design 6.5 ②)
     "content_retries": int,      # empty or cut-off answers (design 6.5 ③)
     "retry_temperature": float,  # temperature of content retries
+    "retry_top_p": float,        # top_p of content retries. Must leave room to sample: with top_p 0.001 only the
+                                 # likeliest token is kept, and the retry repeats the first answer (design 6.5 ③)
 }
 AT_LEAST_0 = ("item_review_cap", "temperature", "transient_retries", "content_retries", "retry_temperature")
 AT_LEAST_1 = ("aux_item_cap", "user_item_cap",          # an aux / user profile needs an item
@@ -106,6 +108,7 @@ class Settings:
     transient_retries: int
     content_retries: int
     retry_temperature: float
+    retry_top_p: float
 
     def as_dict(self) -> dict:
         return {k: getattr(self, k) for k in CONFIG_KEYS}
@@ -153,8 +156,9 @@ def load_settings(path: Path) -> Settings:
     if data["user_review_mode"] not in USER_REVIEW_MODES:
         raise ValueError(f"설정 키 user_review_mode의 값은 {', '.join(USER_REVIEW_MODES)} 중 하나여야 합니다: "
                          f"{data['user_review_mode']!r}")
-    if not 0 < data["top_p"] <= 1:
-        raise ValueError(f"설정 키 top_p의 값은 0보다 크고 1 이하여야 합니다: {data['top_p']}")
+    for key in ("top_p", "retry_top_p"):
+        if not 0 < data[key] <= 1:
+            raise ValueError(f"설정 키 {key}의 값은 0보다 크고 1 이하여야 합니다: {data[key]}")
     if data["max_tokens"] >= data["context_length"]:
         raise ValueError(f"max_tokens({data['max_tokens']})는 context_length({data['context_length']})보다 "
                          f"작아야 합니다")
@@ -739,6 +743,7 @@ class Outcome:
     status: str                 # ok / content_failed / transient_failed / too_long
     attempt: int                # content attempts sent (1 = the first); 0 when nothing was sent
     temperature: float | None   # of the last attempt
+    top_p: float | None         # of the last attempt
     seed: int | None            # of the last attempt: seed + attempt - 1, so retries do not repeat themselves
     finish_reason: str | None
     prompt_tokens: int | None   # pre-check count; equals the server's count for every answer received
@@ -761,7 +766,7 @@ async def generate(client, settings: Settings, prompt: str, raw_profile: str, re
     - connection error / timeout / 5xx (6.5 ②): up to transient_retries retries with growing waits, then
       transient_failed; a rerun picks the entity up again
     - empty answer or finish_reason other than "stop" (6.5 ③): up to content_retries more attempts at
-      retry_temperature, then content_failed
+      retry_temperature and retry_top_p, then content_failed
     - prompt token mismatch (6.4 rule 2) or a refused request: TokenMismatch / ServerError, the stage stops
     """
     messages = chat_messages(prompt, raw_profile)
@@ -779,7 +784,7 @@ async def generate(client, settings: Settings, prompt: str, raw_profile: str, re
                 await sleep(min(2.0 ** n, BACKOFF_CAP))
 
     def outcome(status, **fields) -> Outcome:
-        empty = dict(attempt=0, temperature=None, seed=None, finish_reason=None, prompt_tokens=None,
+        empty = dict(attempt=0, temperature=None, top_p=None, seed=None, finish_reason=None, prompt_tokens=None,
                      completion_tokens=None, trimmed=False, text=None, error=None)
         return Outcome(status=status, transient_retries=retries, **{**empty, **fields})
 
@@ -800,12 +805,16 @@ async def generate(client, settings: Settings, prompt: str, raw_profile: str, re
         return outcome("transient_failed", error=str(e))
 
     for attempt in range(1, settings.content_retries + 2):
-        temperature = settings.temperature if attempt == 1 else settings.retry_temperature
+        if attempt == 1:
+            temperature, top_p = settings.temperature, settings.top_p
+        else:
+            temperature, top_p = settings.retry_temperature, settings.retry_top_p
         seed = settings.seed + attempt - 1
-        sent = dict(attempt=attempt, temperature=temperature, seed=seed, prompt_tokens=tokens, trimmed=trimmed)
+        sent = dict(attempt=attempt, temperature=temperature, top_p=top_p, seed=seed, prompt_tokens=tokens,
+                    trimmed=trimmed)
         try:
             response = await with_retries(lambda: guarded(client.chat.completions.create(
-                model=settings.model, messages=messages, temperature=temperature, top_p=settings.top_p,
+                model=settings.model, messages=messages, temperature=temperature, top_p=top_p,
                 max_tokens=settings.max_tokens, seed=seed,
                 extra_body={"chat_template_kwargs": template_kwargs(settings)}), "/v1/chat/completions"))
         except TransientError as e:
@@ -837,7 +846,11 @@ class TrackingError(Exception):
 # transient_retries only change how the server is reached, so moving the server or tuning them keeps the
 # stage valid.
 LLM_CONFIG_KEYS = ("seed", "model", "context_length", "enable_thinking", "temperature", "top_p", "max_tokens",
-                   "content_retries", "retry_temperature")
+                   "content_retries", "retry_temperature", "retry_top_p")
+# The LLM keys that only shape content retries (design 6.5 ③). An answer accepted on the first attempt does
+# not depend on them, so they are compared only when some success of the stage came from a retry. This
+# also keeps a stage recorded before retry_top_p existed valid, as long as it never needed a retry.
+RETRY_KEYS = ("content_retries", "retry_temperature", "retry_top_p")
 STAGE_CONFIG_KEYS = {
     "item_raw": ("seed", "item_review_cap"),
     "item_llm": LLM_CONFIG_KEYS,
@@ -931,11 +944,15 @@ def save_meta(run: "Run", meta: dict):
     write_atomic(run.out_dir / "meta.json", json.dumps(meta, ensure_ascii=False, indent=2) + "\n")
 
 
-def stage_differences(record: dict, config: dict, inputs=None, prompt=None) -> list:
+def stage_differences(record: dict, config: dict, inputs=None, prompt=None, retried=True) -> list:
     """What differs between a stage record and the current run: config keys of the stage, input hashes,
-    the prompt (LLM stages). inputs / prompt None: not compared."""
+    the prompt (LLM stages). inputs / prompt None: not compared. retried False: no success of the stage
+    came from a content retry, so RETRY_KEYS are not compared."""
     problems = []
-    for key in sorted(set(config) | set(record.get("config", {}))):
+    keys = set(config) | set(record.get("config", {}))
+    if not retried:
+        keys -= set(RETRY_KEYS)
+    for key in sorted(keys):
         if record.get("config", {}).get(key) != config.get(key):
             problems.append(f"설정 {key}: 기록 {record.get('config', {}).get(key)!r}, 지금 {config.get(key)!r}")
     for name in sorted(set(inputs or {}) | (set(record.get("inputs", {})) if inputs is not None else set())):
@@ -946,12 +963,13 @@ def stage_differences(record: dict, config: dict, inputs=None, prompt=None) -> l
     return problems
 
 
-def check_finished_stage(stage: str, record, config: dict, inputs: dict, output: Path, prompt=None):
+def check_finished_stage(stage: str, record, config: dict, inputs: dict, output: Path, prompt=None,
+                         retried=True):
     """Design chapter 10: a finished stage is skipped only if it still matches what it was made from."""
     if not record or record.get("status") != "done":
         raise TrackingError(f"{output}이 있지만 meta.json에 {stage} 완료 기록이 없습니다 "
                             f"(실행이 중간에 끊긴 것으로 보입니다). 파일을 지우고 다시 실행하세요")
-    problems = stage_differences(record, config, inputs, prompt)
+    problems = stage_differences(record, config, inputs, prompt, retried)
     if record.get("output") != file_hash(output):
         problems.append(f"출력 파일 {output.name}이 기록 이후 바뀌었습니다")
     if problems:
@@ -1288,16 +1306,13 @@ async def run_llm_stage(run: "Run", stage: str, http_client=None, sleep=asyncio.
     record = meta["stages"].get(stage)
 
     if output.exists():
-        check_finished_stage(stage, record, config, inputs, output, prompt)
+        # A finished stage holds only successes, so its content retries all led to a success. No stats
+        # (an older record): assume retries, which compares every key.
+        retried = (record or {}).get("stats", {}).get("content_retries") != 0
+        check_finished_stage(stage, record, config, inputs, output, prompt, retried)
         log(f"이미 완료되어 건너뜁니다: {output}")
         return
-    if record:
-        problems = stage_differences(record, config, prompt=prompt)
-        if problems:
-            raise TrackingError(f"{stage}이 진행 중이지만 지금과 맞지 않습니다:\n  - " + "\n  - ".join(problems) +
-                                "\n진행 중인 로그는 기록된 설정과 프롬프트로 만든 것입니다. "
-                                "설정을 바꾸려면 새 이름의 설정 파일을 만드세요")
-    elif log_path.exists():
+    if not record and log_path.exists():
         raise TrackingError(f"{log_path}가 있지만 meta.json에 {stage} 기록이 없습니다. 로그를 지우고 다시 실행하세요")
 
     with open(raw_path, encoding="utf-8") as f:
@@ -1306,6 +1321,13 @@ async def run_llm_stage(run: "Run", stage: str, http_client=None, sleep=asyncio.
         raise TrackingError(f"{raw_path}의 {idx_key}가 0부터 차례대로가 아닙니다")
     raw_hashes = [text_hash(row["text"]) for row in rows]
     latest = latest_log_lines(log_path, idx_key, raw_hashes)
+    if record:
+        retried = any(line["status"] == "ok" and line["attempt"] > 1 for line in latest.values())
+        problems = stage_differences(record, config, prompt=prompt, retried=retried)
+        if problems:
+            raise TrackingError(f"{stage}이 진행 중이지만 지금과 맞지 않습니다:\n  - " + "\n  - ".join(problems) +
+                                "\n진행 중인 로그는 기록된 설정과 프롬프트로 만든 것입니다. "
+                                "설정을 바꾸려면 새 이름의 설정 파일을 만드세요")
     todo = [row for row in rows if latest.get(row[idx_key], {}).get("status") != "ok"]
 
     if todo:

@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parent.parent
 GOOD = {"seed": 2020, "item_review_cap": 5, "aux_item_cap": 5, "user_item_cap": 5, "user_review_mode": "all",
         "model": "Qwen3-4B", "base_url": "http://localhost:8080/v1", "api_key_env": "LLAMA_API_KEY", "context_length": 8192,
         "enable_thinking": False, "temperature": 0.0, "top_p": 0.001, "max_tokens": 512, "concurrency": 4,
-        "transient_retries": 5, "content_retries": 2, "retry_temperature": 0.7}
+        "transient_retries": 5, "content_retries": 2, "retry_temperature": 0.7, "retry_top_p": 0.8}
 
 
 def write_config(path: Path, data) -> Path:
@@ -67,6 +67,9 @@ def test_settings_as_dict_keeps_key_order():
     ({**GOOD, "max_tokens": 0}, "1 이상"),
     ({**GOOD, "top_p": 0}, "0보다 크고 1 이하"),
     ({**GOOD, "top_p": 1.5}, "0보다 크고 1 이하"),
+    ({**GOOD, "retry_top_p": 0}, "retry_top_p의 값은 0보다 크고 1 이하"),
+    ({**GOOD, "retry_top_p": 1.5}, "retry_top_p의 값은 0보다 크고 1 이하"),
+    ({**GOOD, "retry_top_p": "0.8"}, "float"),
     ({**GOOD, "max_tokens": 8192}, "context_length"),
     ({**GOOD, "model": " "}, "비어 있습니다"),
     ({**GOOD, "base_url": "localhost:8080/v1"}, "http://"),

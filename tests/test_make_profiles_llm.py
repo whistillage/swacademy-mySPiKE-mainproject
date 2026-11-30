@@ -238,7 +238,8 @@ def test_clean_answer(raw, cleaned):
 def test_generate_ok():
     server = FakeServer()
     out, waits = gen(server)
-    assert (out.status, out.attempt, out.temperature, out.seed, out.finish_reason) == ("ok", 1, 0.0, 2020, "stop")
+    assert (out.status, out.attempt, out.temperature, out.top_p, out.seed, out.finish_reason) == \
+        ("ok", 1, 0.0, 0.001, 2020, "stop")
     assert out.text == "'Book A' is a short novel." and out.error is None and waits == []
     [body] = server.chat_bodies()
     assert out.prompt_tokens == server.prompt_tokens(body) and out.completion_tokens == 6
@@ -261,11 +262,14 @@ def test_generate_too_long_is_not_sent():
 
 @pytest.mark.parametrize("first", [answer(finish="length"), answer(""), answer("<think>only thinking</think>"),
                                    answer(finish="content_filter")])
-def test_generate_content_failure_retried_at_retry_temperature(first):
+def test_generate_content_failure_retried_with_retry_settings(first):
+    """A retry changes temperature and top_p both: with top_p 0.001 only the likeliest token is left, and a
+    higher temperature alone would repeat the first answer (design 6.5 ③)."""
     server = FakeServer(chat=[first])
     out, waits = gen(server)
-    assert (out.status, out.attempt, out.temperature, out.seed) == ("ok", 2, 0.7, 2021)
+    assert (out.status, out.attempt, out.temperature, out.top_p, out.seed) == ("ok", 2, 0.7, 0.8, 2021)
     assert [b["temperature"] for b in server.chat_bodies()] == [0.0, 0.7]
+    assert [b["top_p"] for b in server.chat_bodies()] == [0.001, 0.8]
     assert [b["seed"] for b in server.chat_bodies()] == [2020, 2021] and waits == []
 
 
@@ -327,8 +331,8 @@ def test_generate_answer_without_usage_stops_everything():
 
 def test_outcome_as_dict_keys():
     out, _ = gen(FakeServer())
-    assert list(out.as_dict()) == ["status", "attempt", "temperature", "seed", "finish_reason", "prompt_tokens",
-                                   "completion_tokens", "transient_retries", "trimmed", "text", "error"]
+    assert list(out.as_dict()) == ["status", "attempt", "temperature", "top_p", "seed", "finish_reason",
+                                   "prompt_tokens", "completion_tokens", "transient_retries", "trimmed", "text", "error"]
 
 
 # ---------------------------------------------------------------- trimming reviews (design 6.4 rule 3)
@@ -545,9 +549,9 @@ def test_item_llm_writes_log_final_profiles_and_meta(stage):
     assert sorted(line["item_idx"] for line in lines) == list(range(len(raw)))
     assert all(line["status"] == "ok" and line["raw_sha256"] == mp.text_hash(raw[line["item_idx"]]["text"])
                for line in lines)
-    assert list(lines[0]) == ["item_idx", "raw_sha256", "status", "attempt", "temperature", "seed", "finish_reason",
-                              "prompt_tokens", "completion_tokens", "transient_retries", "trimmed", "text", "error",
-                              "time"]
+    assert list(lines[0]) == ["item_idx", "raw_sha256", "status", "attempt", "temperature", "top_p", "seed",
+                              "finish_reason", "prompt_tokens", "completion_tokens", "transient_retries", "trimmed",
+                              "text", "error", "time"]
     bodies = stage.server.chat_bodies()                          # one request per item: item prompt + raw profile
     assert sorted(b["messages"][1]["content"] for b in bodies) == sorted(r["text"] for r in raw)
     assert all(b["messages"] == mp.chat_messages("Summarize the item.", b["messages"][1]["content"]) for b in bodies)
@@ -692,6 +696,61 @@ def test_item_llm_config_change_while_incomplete_stops(stage, capsys):
     assert stage.cli() == 3
     out = capsys.readouterr().out
     assert "진행 중이지만" in out and "설정 temperature: 기록 0.0, 지금 0.5" in out
+
+
+def drop_recorded_key(stage: Stage, key: str):
+    """As if item_llm had been recorded before `key` existed."""
+    meta = stage.meta()
+    del meta["stages"]["item_llm"]["config"][key]
+    (stage.out / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+
+
+def test_item_llm_retry_keys_do_not_matter_without_retried_successes(stage, capsys):
+    assert stage.cli() == 0                                     # every item on the first attempt
+    stage.set_config(content_retries=1, retry_temperature=0.5, retry_top_p=1.0)
+    capsys.readouterr()
+    assert stage.cli() == 0
+    assert "이미 완료되어 건너뜁니다" in capsys.readouterr().out
+
+
+def test_item_llm_retry_key_change_after_a_retried_success_stops(stage, capsys):
+    stage.server = FakeServer(chat=[answer(finish="length")])  # one item needs a retry
+    assert stage.cli() == 0 and stage.record()["stats"]["content_retries"] == 1
+    stage.set_config(retry_top_p=1.0)
+    assert stage.cli() == 3
+    assert "설정 retry_top_p: 기록 0.8, 지금 1.0" in capsys.readouterr().out
+
+
+def test_item_llm_done_before_retry_top_p_existed_stays_valid(stage, capsys):
+    assert stage.cli() == 0
+    drop_recorded_key(stage, "retry_top_p")
+    capsys.readouterr()
+    assert stage.cli() == 0
+    assert "이미 완료되어 건너뜁니다" in capsys.readouterr().out
+
+
+def test_item_llm_incomplete_before_retry_top_p_existed_resumes(stage):
+    """The book aux case: a content failure left with the old retries; rerun with retry_top_p set."""
+    stage.set_config(concurrency=1)
+    stage.server = FakeServer(chat=[answer("loop", finish="length")] * 3)
+    assert stage.cli() == 4
+    drop_recorded_key(stage, "retry_top_p")
+    stage.server = FakeServer()
+    assert stage.cli() == 0
+    assert len(stage.server.chat_bodies()) == 1                # only the failed item is sent again
+    rec = stage.record()
+    assert rec["status"] == "done" and rec["config"]["retry_top_p"] == 0.8
+
+
+def test_item_llm_retry_key_change_while_incomplete_after_a_retried_success_stops(stage, capsys):
+    stage.set_config(concurrency=1, transient_retries=0)
+    stage.server = FakeServer(chat=[answer(finish="length"), answer(), status(503)])   # item 0 retried, item 1 fails
+    assert stage.cli() == 4
+    stage.set_config(concurrency=1, transient_retries=0, retry_temperature=0.5)
+    capsys.readouterr()
+    assert stage.cli() == 3
+    out = capsys.readouterr().out
+    assert "진행 중이지만" in out and "설정 retry_temperature: 기록 0.7, 지금 0.5" in out
 
 
 def test_item_llm_prompt_change_after_done_stops(stage, capsys):
