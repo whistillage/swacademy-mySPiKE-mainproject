@@ -7,8 +7,8 @@
 The command line takes only paths and the stage; every other setting lives in the config file
 (design chapter 9). The output folder name is <prep version>_<config file name> (design 8.1).
 
-Implemented stages: item_raw, item_llm, aux_raw, aux_llm, user_raw, user_llm (not yet: all). The text
-embeddings are a separate step, make_embeddings.py (embedding design).
+all runs the six stages in the order above and stops at the first one that does not succeed
+(generalization design 4.2). The text embeddings are a separate step, make_embeddings.py (embedding design).
 
 Output (design chapter 8), <kind> = item | aux | user:
     profile/<version>_<method>/raw/item_raw_profiles.jsonl   {"item_idx", "item_id", "text", "review_spans"} per line
@@ -20,8 +20,8 @@ Output (design chapter 8), <kind> = item | aux | user:
     profile/<version>_<method>/profile.log                   progress lines
 
 A finished stage (its output file exists) is skipped after checking it still matches the prep,
-the config keys it used, its input files (and its prompt); the code never deletes anything (design
-chapter 10). An unfinished LLM stage resumes from its log.
+the config keys it used, its input files (and its prompt, or aux_raw's aux_items_word); the code never
+deletes anything (design chapter 10). An unfinished LLM stage resumes from its log.
 
 Standard library only (Python 3.10+) for the raw-profile stages. The LLM stages need openai and a
 llama.cpp llama-server (OpenAI-compatible API).
@@ -39,14 +39,16 @@ import re
 import subprocess
 import sys
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from pathlib import Path
 
 
 # ---------------------------------------------------------------- stages
 
-STAGES = ("item_raw", "item_llm", "aux_raw", "aux_llm", "user_raw", "user_llm", "all")
+# Generalization design 4.2: --stage all runs the six stages in this order (aux and user both need item_llm)
+ALL_STAGES = ("item_raw", "item_llm", "aux_raw", "aux_llm", "user_raw", "user_llm")
+STAGES = (*ALL_STAGES, "all")
 
 # stage -> function(run). Filled in as stages are implemented.
 STAGE_RUNNERS = {}
@@ -1470,14 +1472,16 @@ def check_run(run: Run):
         raise ValueError(f"설정 파일 이름은 영어 소문자, 숫자, '-'만 쓸 수 있습니다: {run.config_path.name}")
     if not (run.prep_dir / "meta.json").is_file():
         raise ValueError(f"prep 폴더가 없거나 meta.json이 없습니다: {run.prep_dir}")
-    if run.stage not in STAGE_RUNNERS:
-        raise ValueError(f"아직 구현되지 않은 단계입니다: {run.stage}")
-    if run.stage in LLM_STAGES:
+    stages = ALL_STAGES if run.stage == "all" else (run.stage,)   # all: everything checked before the first stage
+    missing = [stage for stage in stages if stage not in STAGE_RUNNERS]
+    if missing:
+        raise ValueError(f"아직 구현되지 않은 단계입니다: {', '.join(missing)}")
+    if any(stage in LLM_STAGES for stage in stages):
         try:
             import openai  # noqa: F401
         except ImportError:
             raise ValueError("LLM 단계에는 openai 패키지가 필요합니다: pip install -r requirements.txt") from None
-    if run.stage in LLM_STAGES or run.stage == "aux_raw":   # aux_raw reads aux_items_word (generalization 4.1)
+    if any(stage in LLM_STAGES or stage == "aux_raw" for stage in stages):   # aux_raw: aux_items_word (generalization 4.1)
         load_prompts(run.domain_dir.name)
 
 
@@ -1496,7 +1500,8 @@ def parse_args(argv=None) -> argparse.Namespace:
 def main(argv=None) -> int:
     """Exit codes: 0 success, 2 config error, 3 prep / output / tracking error, 4 stage incomplete (some
     entities failed; rerun to retry them), 5 server error (wrong server or model, refused request, prompt
-    token mismatch)."""
+    token mismatch). --stage all (generalization design 4.2): the six stages in order, each checked and
+    skipped when done as on its own; the first stage that does not succeed stops it with its exit code."""
     a = parse_args(argv)
     try:
         run = Run(domain_dir=a.domain_dir, prep_version=a.prep, config_path=a.config, stage=a.stage,
@@ -1505,6 +1510,20 @@ def main(argv=None) -> int:
     except ValueError as e:
         print(f"설정 오류: {e}")
         return 2
+    if run.stage != "all":
+        return run_stage(run)
+    for stage in ALL_STAGES:
+        code = run_stage(replace(run, stage=stage))
+        if code:
+            print(f"[all] {stage}에서 멈췄습니다 (종료 코드 {code}). "
+                  f"고친 뒤 같은 명령을 다시 실행하면 끝난 단계는 건너뛰고 이어서 합니다")
+            return code
+    print(f"[all] 6단계가 모두 끝났습니다: {run.out_dir}")
+    return 0
+
+
+def run_stage(run: Run) -> int:
+    """One stage; its errors become exit codes (see main)."""
     try:
         STAGE_RUNNERS[run.stage](run)
     except PrepError as e:

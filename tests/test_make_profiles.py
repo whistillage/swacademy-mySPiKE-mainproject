@@ -222,9 +222,19 @@ def test_missing_prep(tmp_path, monkeypatch):
         mp.check_run(run)
 
 
-def test_unimplemented_stage(tmp_path):
+@pytest.mark.parametrize("stage", ["user_llm", "all"])     # all checks every stage it would run
+def test_unimplemented_stage(tmp_path, monkeypatch, stage):
+    monkeypatch.delitem(mp.STAGE_RUNNERS, "user_llm")
+    run = make_run(make_domain(tmp_path), tmp_path / "qwen3-4b.json", stage=stage)
+    with pytest.raises(ValueError, match="아직 구현되지 않은 단계입니다: user_llm"):
+        mp.check_run(run)
+
+
+def test_all_checks_the_domain_file_first(tmp_path, monkeypatch):
+    """--stage all holds LLM stages and aux_raw, so a missing domain file stops it before item_raw."""
+    monkeypatch.setattr(mp, "PROMPTS_DIR", tmp_path / "prompts")
     run = make_run(make_domain(tmp_path), tmp_path / "qwen3-4b.json", stage="all")
-    with pytest.raises(ValueError, match="아직 구현되지 않은 단계"):
+    with pytest.raises(ValueError, match="프롬프트 파일이 없습니다"):
         mp.check_run(run)
 
 
@@ -237,11 +247,53 @@ def test_main_config_error_exit_code(tmp_path, capsys):
     assert "빠진 키" in capsys.readouterr().out
 
 
-def test_main_unimplemented_stage_exit_code(tmp_path, capsys):
+def test_main_unimplemented_stage_exit_code(tmp_path, monkeypatch, capsys):
+    monkeypatch.delitem(mp.STAGE_RUNNERS, "user_llm")
     domain = make_domain(tmp_path)
     config = write_config(tmp_path / "qwen3-4b.json", GOOD)
-    assert mp.main([str(domain), "--prep", "v1", "--config", str(config), "--stage", "all"]) == 2
+    assert mp.main([str(domain), "--prep", "v1", "--config", str(config), "--stage", "user_llm"]) == 2
     assert "아직 구현되지 않은 단계" in capsys.readouterr().out
+
+
+@pytest.fixture
+def recorded_stages(tmp_path, monkeypatch):
+    """A toy domain whose six stage runners only record their names; set fail[stage] = exception to make
+    one raise. Returns (main arguments for --stage all, called stage names, fail)."""
+    called, fail = [], {}
+    for stage in mp.ALL_STAGES:
+        def runner(run, stage=stage):
+            called.append(run.stage)
+            if stage in fail:
+                raise fail[stage]
+        monkeypatch.setitem(mp.STAGE_RUNNERS, stage, runner)
+    write_config(tmp_path / "prompts" / "toy.json", GOOD_PROMPTS)
+    monkeypatch.setattr(mp, "PROMPTS_DIR", tmp_path / "prompts")
+    domain = make_domain(tmp_path)
+    config = write_config(tmp_path / "qwen3-4b.json", GOOD)
+    return [str(domain), "--prep", "v1", "--config", str(config), "--stage", "all"], called, fail
+
+
+def test_main_all_runs_the_six_stages_in_order(recorded_stages, capsys):
+    argv, called, _ = recorded_stages
+    assert mp.main(argv) == 0
+    assert called == ["item_raw", "item_llm", "aux_raw", "aux_llm", "user_raw", "user_llm"]
+    assert "[all] 6단계가 모두 끝났습니다" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("error, code, message", [
+    (mp.StageIncomplete("2개 실패"), 4, "미완료: 2개 실패"),
+    (mp.TrackingError("기록이 다릅니다"), 3, "추적 오류: 기록이 다릅니다"),
+    (mp.ServerError("연결할 수 없습니다"), 5, "서버 오류: 연결할 수 없습니다"),
+    (mp.PrepError("파일이 없습니다"), 3, "prep 오류: 파일이 없습니다"),
+])
+def test_main_all_stops_at_the_first_stage_that_fails(recorded_stages, capsys, error, code, message):
+    argv, called, fail = recorded_stages
+    fail["aux_llm"] = error
+    assert mp.main(argv) == code
+    assert called == ["item_raw", "item_llm", "aux_raw", "aux_llm"]          # user_raw, user_llm not run
+    out = capsys.readouterr().out
+    assert message in out and f"[all] aux_llm에서 멈췄습니다 (종료 코드 {code})" in out
+    assert "모두 끝났습니다" not in out
 
 
 def test_main_runs_stage(tmp_path, monkeypatch):

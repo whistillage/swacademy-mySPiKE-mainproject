@@ -906,3 +906,65 @@ def test_user_llm_warns_when_raw_profiles_have_no_spans(user_stage):
     (user_stage.out / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
     assert user_stage.cli("user_llm") == 0
     assert "review_spans가 없어" in (user_stage.out / "profile.log").read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------- --stage all (generalization design 4.2)
+
+def started_stages(stage: Stage) -> list:
+    """Stage names in the order their "시작" lines appear in profile.log."""
+    lines = (stage.out / "profile.log").read_text(encoding="utf-8").splitlines()
+    return [line.split("[")[1].split("]")[0] for line in lines if "] 시작" in line]
+
+
+def test_all_builds_every_profile_from_prep(tmp_path, monkeypatch, capsys):
+    st = make_stage(tmp_path, monkeypatch, run_item_raw=False)
+    assert st.cli("all") == 0
+    assert started_stages(st) == list(mp.ALL_STAGES)
+    meta = st.meta()
+    assert {s: meta["stages"][s]["status"] for s in mp.ALL_STAGES} == dict.fromkeys(mp.ALL_STAGES, "done")
+    assert [len(st.jsonl(f"llm/{kind}_llm_profiles.jsonl")) for kind in ("item", "aux", "user")] == [4, 2, 3]
+    assert "[all] 6단계가 모두 끝났습니다" in capsys.readouterr().out
+
+
+def test_all_rerun_skips_every_stage_without_the_server(tmp_path, monkeypatch, capsys):
+    """Finished LLM stages are skipped before reaching the server, so a rerun works with it off (the
+    pipeline asks to turn it off before the embeddings, generalization design 5.2)."""
+    st = make_stage(tmp_path, monkeypatch, run_item_raw=False)
+    assert st.cli("all") == 0
+    before = st.meta()
+    capsys.readouterr()
+    st.server = FakeServer(**{path: raise_(httpx2.ConnectError("refused"))
+                              for path in ("/v1/models", "/props", "/apply-template", "/tokenize", "/v1/chat/completions")})
+    assert st.cli("all") == 0
+    assert capsys.readouterr().out.count("이미 완료되어 건너뜁니다") == 6
+    assert st.server.requests == [] and st.meta() == before
+
+
+def test_all_stops_at_an_incomplete_stage_and_a_rerun_goes_on(tmp_path, monkeypatch, capsys):
+    st = make_stage(tmp_path, monkeypatch, run_item_raw=False)
+    server = FakeServer()
+
+    def chat(body):   # aux answers are cut off (finish_reason length), so aux_llm stays incomplete
+        finish = "length" if body["messages"][0]["content"] == TOY_PROMPTS["aux"] else "stop"
+        return answer(finish=finish)(body, server)
+    server.routes["/v1/chat/completions"] = chat
+    st.server = server
+    assert st.cli("all") == 4
+    assert "[all] aux_llm에서 멈췄습니다 (종료 코드 4)" in capsys.readouterr().out
+    meta = st.meta()
+    assert meta["stages"]["aux_llm"]["status"] == "incomplete"
+    assert "user_raw" not in meta["stages"] and "user_llm" not in meta["stages"]
+
+    st.server = FakeServer()
+    assert st.cli("all") == 0
+    systems = [body["messages"][0]["content"] for body in st.server.chat_bodies()]
+    assert TOY_PROMPTS["item"] not in systems                    # item_llm was done: nothing sent again
+    assert systems.count(TOY_PROMPTS["aux"]) == 2 and systems.count(TOY_PROMPTS["user"]) == 3
+    assert all(st.meta()["stages"][s]["status"] == "done" for s in mp.ALL_STAGES)
+
+
+def test_all_without_domain_file_creates_nothing(tmp_path, monkeypatch, capsys):
+    st = make_stage(tmp_path, monkeypatch, run_item_raw=False)
+    (st.prompts / "toy.json").unlink()
+    assert st.cli("all") == 2
+    assert "프롬프트 파일이 없습니다" in capsys.readouterr().out and not st.out.exists()
