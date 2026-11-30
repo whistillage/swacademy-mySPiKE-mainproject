@@ -10,7 +10,7 @@ mySPiKE/
 ├── validate_dataset.py     input validation for data team submissions   (Step 2)
 ├── preprocess.py           raw/ -> prep/<version>/                       (Step 2)
 ├── make_profiles.py        prep/<version>/ -> profile/<version>_<method>/ (Step 3)
-├── make_embeddings.py      profile/<ver>/llm/ -> profile/<ver>/emb/<encoder>/ (Step 4, in progress)
+├── make_embeddings.py      profile/<ver>/llm/ -> profile/<ver>/emb/<encoder>/ (Step 4)
 ├── configs/profile/        one JSON file per profile method, e.g. qwen3-4b.json
 ├── configs/embedding/      one JSON file per text encoder, e.g. simcse-roberta-large.json
 ├── prompts/                LLM prompts per domain, e.g. book.json (_sample.json: template)
@@ -24,6 +24,7 @@ mySPiKE/
         └── profile/<ver>_<method>/   profiles (Step 3) + embeddings (Step 4)
             ├── raw/        item_raw_profiles.jsonl ...
             ├── llm/        item_llm_log.jsonl, item_llm_profiles.jsonl ...
+            ├── emb/<encoder>/  {item,aux,user}_embeddings.npz, meta.json, embed.log (Step 4)
             ├── meta.json   prep hash, per-stage config / inputs / stats
             └── profile.log
 ```
@@ -60,6 +61,20 @@ LD_LIBRARY_PATH=. ./llama-server -m Qwen3-4B-Q4_K_M.gguf --alias Qwen3-4B --jinj
 - 서버 주소는 설정의 `base_url`(`http://localhost:8080/v1`). API 키는 설정의 `api_key_env`가 가리키는 환경변수(`LLAMA_API_KEY`)에서 읽고, 없으면 아무 값을 보낸다 (로컬 서버는 확인하지 않음).
 - book에서 GPU 메모리 약 7.2GB. LLM 세 단계(호출 46,751건)에 약 9시간 40분이 걸렸다 (아이템 8,475개 2시간 15분, aux 23,330개 3시간 20분, 사용자 14,946명 4시간 7분).
 
+## 텍스트 인코더
+
+`make_embeddings.py`는 LLM 프로필 글을 문장 인코더로 1024차원 벡터로 바꾼다 (「임베딩 설계서」).
+
+| 항목 | 사용한 것 (book, RTX 5060 8GB) |
+|---|---|
+| 모델 | Hugging Face `princeton-nlp/sup-simcse-roberta-large`, 리비전 `96d164d9950b72f4ce179cb1eb3414de0910953f` |
+| 가중치 | `pytorch_model.bin` (1,421,571,527바이트), SHA-256 `b97bbd5aa01a5ab66f6e2d8bb96bb78aa01f81238787cfa9dc28b3f950f3da78` |
+| 벡터 | 마지막 층 CLS 토큰 벡터 (`pooling` `cls`), fp32, 정규화 없음. 저자 글을 넣으면 저자 벡터가 그대로 나온다 (코사인 1.000000, `tools/check_author_embeddings.py`) |
+
+- 모델은 처음 실행할 때 Hugging Face 캐시(`~/.cache/huggingface/hub`)에 받는다 (설정·토크나이저 파일과 가중치 파일 하나, 약 1.4GB). 그다음부터는 캐시를 쓴다. 가중치는 해시를 확인한 뒤 불러온다.
+- GPU 메모리 약 2GB. **llama-server와 동시에 돌리지 않는다** (서버가 약 7.2GB를 씀).
+- book 46,751개(아이템 8,475 / aux 23,330 / 사용자 14,946)에 약 25분, 결과 파일은 약 192MB였다.
+
 ## 사용법
 
 ```bash
@@ -85,6 +100,16 @@ python make_profiles.py data/<domain> --prep v1 --config configs/profile/qwen3-4
 #   LLM 단계가 중간에 멈추거나 미완료로 끝나면 같은 명령으로 다시 실행한다 (성공한 것은 건너뜀).
 #     내용 실패(content_failed)는 같은 seed로 다시 보내므로 대개 다시 실패한다 (설계서 6.5절).
 #   설정이나 프롬프트를 바꾸려면 새 이름의 설정 파일을 만든다 (새 폴더가 생김).
+
+# 텍스트 임베딩 (프로필의 item_llm, aux_llm, user_llm이 끝나야 실행된다)
+python make_embeddings.py data/<domain> --profile v1_qwen3-4b --config configs/embedding/simcse-roberta-large.json
+#   출력: data/<domain>/profile/v1_qwen3-4b/emb/simcse-roberta-large/  (폴더 이름 = 설정 파일 이름)
+#     {item,aux,user}_embeddings.npz: ids (번호 문자열) + embeddings (float32 [개수, 1024]). aux 번호는 KG node_idx
+#   종료 코드: 0 성공 / 2 설정 오류 (모델을 받을 수 없음, 가중치 해시 불일치 포함) / 3 추적 오류
+#   완료된 임베딩은 건너뛴다. 다시 만들려면 폴더를 직접 지운다. 인코더를 바꾸려면 새 이름의 설정 파일을 만든다.
+
+# 우리 인코더가 저자 글에서 저자 벡터를 그대로 내는지 확인 (풀링 3가지를 비교, 읽기만 함)
+python tools/check_author_embeddings.py ../SPiKE/spike/datasets/kg/amazon-book_kg --config configs/embedding/simcse-roberta-large.json
 
 # 저자 book 데이터 -> 명세 형식 5개 파일 (data/book/raw/)
 python tools/convert_book.py ../SPiKE/spike/datasets/kg/amazon-book_kg data/book/raw
