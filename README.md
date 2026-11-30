@@ -11,7 +11,7 @@ mySPiKE/
 ├── preprocess.py           raw/ -> prep/<version>/                       (Step 2)
 ├── make_profiles.py        prep/<version>/ -> profile/<version>_<method>/ (Step 3)
 ├── make_embeddings.py      profile/<ver>/llm/ -> profile/<ver>/emb/<encoder>/ (Step 4)
-├── train.py                SPiKE training and evaluation (Step 5, in progress; from the authors' code, NOTICE.md)
+├── train.py                prep + profile/<ver>/emb/<encoder>/ -> train/<run>/ (Step 5; from the authors' code, NOTICE.md)
 ├── spike_model.py          the SPiKE model (from the authors' code, NOTICE.md)
 ├── configs/profile/        one JSON file per profile method, e.g. qwen3-4b.json
 ├── configs/embedding/      one JSON file per text encoder, e.g. simcse-roberta-large.json
@@ -24,12 +24,14 @@ mySPiKE/
     └── <domain>/
         ├── raw/            data team submission (5 files)
         ├── prep/<ver>/     preprocessing output
-        └── profile/<ver>_<method>/   profiles (Step 3) + embeddings (Step 4)
-            ├── raw/        item_raw_profiles.jsonl ...
-            ├── llm/        item_llm_log.jsonl, item_llm_profiles.jsonl ...
-            ├── emb/<encoder>/  {item,aux,user}_embeddings.npz, meta.json, embed.log (Step 4)
-            ├── meta.json   prep hash, per-stage config / inputs / stats
-            └── profile.log
+        ├── profile/<ver>_<method>/   profiles (Step 3) + embeddings (Step 4)
+        │   ├── raw/        item_raw_profiles.jsonl ...
+        │   ├── llm/        item_llm_log.jsonl, item_llm_profiles.jsonl ...
+        │   ├── emb/<encoder>/  {item,aux,user}_embeddings.npz, meta.json, embed.log (Step 4)
+        │   ├── meta.json   prep hash, per-stage config / inputs / stats
+        │   └── profile.log
+        └── train/<YYYYMMDD-HHMMSS>_<config>/   one folder per training run (Step 5)
+            └── meta.json, train.log, best.pth, tensorboard/
 ```
 
 ## 환경
@@ -88,7 +90,7 @@ LD_LIBRARY_PATH=. ./llama-server -m Qwen3-4B-Q4_K_M.gguf --alias Qwen3-4B --jinj
 
 ## 학습 결과 (book)
 
-`train.py`로 book을 저자 설정(`configs/train/spike.json`) 그대로 학습했다 (2026-11-30, 코드 `e1db761`, RTX 5060 8GB). 500 epoch를 모두 돌았고 (조기 종료 없음) 3시간 52분 (epoch당 약 28초) 걸렸다. best epoch는 490이다 (저자 재실행도 490).
+`train.py`로 book을 저자 설정(`configs/train/spike.json`) 그대로 학습했다 (2026-11-30, 코드 `e1db761`, RTX 5060 8GB). 500 epoch를 모두 돌았고 (조기 종료 없음) 약 4시간 (epoch당 약 29초) 걸렸다. best epoch는 490이다 (저자 재실행도 490).
 
 | | R@10 | R@20 | R@40 | N@10 | N@20 | N@40 |
 |---|---|---|---|---|---|---|
@@ -110,7 +112,7 @@ R@20이 저자 재실행보다 8.8% 낮다. 다만 아래처럼 조건이 달라
 
 - 분할 차이로는 recall 차이가 설명되지 않는다. train 인기순 추천의 R@20은 두 분할에서 거의 같다 (저자 test 0.0571, 우리 test 0.0591).
 - NDCG는 사용자당 정답이 적으면 낮게 나온다. 인기순 추천도 우리 분할에서 낮다 (N@20 0.0323 → 0.0292). 그래서 NDCG는 두 분할 사이에서 바로 비교하지 않는다.
-- 프로필 LLM의 영향과 리뷰 범위의 영향은 이 결과만으로 나눌 수 없다.
+- 프로필 LLM의 영향과 리뷰 범위의 영향은 이 결과만으로 나눌 수 없다. 자세한 비교와 실행 기록은 「book 학습 결과 보고서」, 대조 실험(Step 7)은 「개선 사항」 5.6절.
 
 ## 사용법
 
@@ -148,15 +150,13 @@ python make_embeddings.py data/<domain> --profile v1_qwen3-4b --config configs/e
 # 우리 인코더가 저자 글에서 저자 벡터를 그대로 내는지 확인 (풀링 3가지를 비교, 읽기만 함)
 python tools/check_author_embeddings.py ../SPiKE/spike/datasets/kg/amazon-book_kg --config configs/embedding/simcse-roberta-large.json
 
-# 학습 (Step 5, 진행 중. 임베딩까지 끝나야 실행된다)
+# 학습 (임베딩까지 끝나야 실행된다)
 python train.py data/<domain> --profile v1_qwen3-4b --embedding simcse-roberta-large --config configs/train/spike.json
 #   prep 버전은 프로필 meta.json에서 가져온다. 학습 전에 임베딩 -> 프로필 -> prep 기록이 이어지는지 확인한다
 #   valid로 best epoch를 고르고, test는 마지막에 한 번 평가한다 (train·valid 아이템은 순위에서 뺌)
 #   출력: data/<domain>/train/<YYYYMMDD-HHMMSS>_<설정 파일 이름>/ (meta.json, train.log, best.pth, tensorboard/)
 #     meta.json: 입력 버전과 해시, 설정, 환경, 상태(incomplete / done), best epoch, valid·test 결과
 #   종료 코드: 0 성공 / 2 설정 오류 / 3 추적 오류 (입력 기록이 서로 맞지 않음)
-#   확인용 (Step 5-5 전에 지움): 저자 데이터를 저자 방식(test로 고르기)대로 읽어 저자 실행을 재현한다
-#     python train.py --author-data ../SPiKE/spike/datasets/kg/amazon-book_kg --config configs/train/spike.json --out <folder>
 
 # 저자 book 데이터 -> 명세 형식 5개 파일 (data/book/raw/)
 python tools/convert_book.py ../SPiKE/spike/datasets/kg/amazon-book_kg data/book/raw
@@ -176,5 +176,6 @@ python tools/make_noisy_book.py data/book/raw data/book_noisy
 | SPiKE_데이터_전처리_구현_결과_보고서 | 검증·전처리 구현과 확인 결과 |
 | SPiKE_LLM_프로필_설계서 | Step 3 원시·LLM 프로필 설계 |
 | SPiKE_임베딩_설계서 | Step 4 프로필 텍스트 임베딩 설계와 book 실행 결과 |
-| SPiKE_학습_설계서 | Step 5 학습 설계: 저자 코드 가져오기, 우리 데이터 연결, valid로 모델 고르기 (초안) |
+| SPiKE_학습_설계서 | Step 5 학습 설계와 book 결과: 저자 코드 가져오기, 우리 데이터 연결, valid로 모델 고르기, 저자 숫자와의 비교 |
+| SPiKE_book_학습_결과_보고서 | book 학습 실행의 기록 (Step 7 실험의 기준): 입력·설정·환경, 결과와 학습 곡선, 저자 결과와의 비교, 시간·메모리, 실행 간 차이 |
 | SPiKE_개선_사항 | 추후 과제, 알려진 한계, 구축팀 데이터 개선 요청 (계속 갱신) |

@@ -1,5 +1,5 @@
-"""train.py and spike_model.py on toy data in our layout and in the authors' format, on the CPU (no GPU or
-real data needed). Skipped without the training packages (requirements-gpu.txt)."""
+"""train.py and spike_model.py on toy data in our layout, on the CPU (no GPU or real data needed). Skipped
+without the training packages (requirements-gpu.txt)."""
 
 import json
 from pathlib import Path
@@ -63,30 +63,7 @@ def test_float_keys_take_integers(tmp_path):
     assert cfg["align_coef"] == 5.0 and isinstance(cfg["align_coef"], float)
 
 
-# ---------------------------------------------------------------- data in the authors' format
-
-N_USERS, N_ITEMS, N_ENTITIES, DIM = 6, 8, 6, 8
-
-
-def write_author_data(folder: Path) -> Path:
-    """6 users with 3 train and 2 test items each, 8 items, 6 other entities, 3 relations, 8-d text vectors."""
-    folder.mkdir(parents=True)
-    train = [[u] + [(u + k) % N_ITEMS for k in range(3)] for u in range(N_USERS)]
-    test = [[u] + [(u + k) % N_ITEMS for k in range(3, 5)] for u in range(N_USERS)]
-    (folder / "train.txt").write_text("".join(" ".join(map(str, r)) + "\n" for r in train))
-    (folder / "test.txt").write_text("".join(" ".join(map(str, r)) + "\n" for r in test))
-    kg = [(i, i % 3, N_ITEMS + i % N_ENTITIES) for i in range(N_ITEMS)]
-    kg += [(i, (i + 1) % 3, N_ITEMS + (i + 2) % N_ENTITIES) for i in range(N_ITEMS)]
-    (folder / "kg_final.txt").write_text("".join(f"{h} {r} {t}\n" for h, r, t in kg + kg[:2]))   # 2 duplicates
-    rng = np.random.default_rng(0)
-    for name, ids in (("user", range(N_USERS)), ("item", range(N_ITEMS)),
-                      ("entity", range(N_ITEMS, N_ITEMS + N_ENTITIES))):
-        ids = [str(i) for i in reversed(ids)]                          # rows not in id order
-        vectors = np.array([[float(i)] * DIM for i in map(int, ids)], dtype=np.float32) + \
-            rng.normal(0, 0.1, (len(ids), DIM)).astype(np.float32)
-        np.savez(folder / f"{name}_embeddings.npz", ids=np.array(ids), embeddings=vectors)
-    return folder
-
+# ---------------------------------------------------------------- reading (the authors' processing)
 
 def test_read_cf_counts_an_item_once(tmp_path):
     (tmp_path / "t.txt").write_text("0 3 1 3\n1 2\n")
@@ -96,17 +73,6 @@ def test_read_cf_counts_an_item_once(tmp_path):
 def test_full_kg_adds_inverse_relations_and_keeps_0_for_interact():
     kg = tr.full_kg(np.array([[0, 0, 5], [1, 1, 6], [0, 0, 5]], dtype=np.int32))
     assert sorted(map(tuple, kg.tolist())) == [(0, 1, 5), (1, 2, 6), (5, 3, 0), (6, 4, 1)]
-
-
-def test_load_author_data(tmp_path):
-    data = tr.load_author_data(write_author_data(tmp_path / "d"), "cpu")
-    assert data.counts == {"user_num": 6, "item_num": 8, "entity_num": 14, "node_num": 20, "relation_num": 7}
-    assert data.ui_mat.shape == (6, 8) and data.ui_mat.nnz == 18 and len(data.train_cf) == 18
-    assert data.kg_edges.shape == (32, 3)                              # 16 unique triples, both directions
-    rows = data.text_entity_emb[:, 0].round().tolist()                 # items, then entities, in id order
-    assert rows == [float(i) for i in range(14)] and data.text_user_emb.shape == (6, DIM)
-    assert data.select_set is data.test_set                           # the authors pick with the test set
-    assert data.test_set[0][0] == [3, 4] and data.test_set[1][0] == [0, 1, 2]
 
 
 # ---------------------------------------------------------------- evaluation
@@ -134,11 +100,15 @@ def test_evaluate_leaves_history_out_and_averages_users():
     assert result["ndcg"].tolist() == pytest.approx([1.0, (1 + ndcg2_user1) / 2])
 
 
-# ---------------------------------------------------------------- our data layout (step 5-2)
+# ---------------------------------------------------------------- our data layout
+
+N_USERS, N_ITEMS, N_ENTITIES, DIM = 6, 8, 6, 8
+
 
 class Ours:
     """A domain folder in our layout: prep/v1, profile/v1_toy and its embeddings emb/enc, with the records
-    chained as the pipeline writes them. Same toy graph as write_author_data, plus one valid item per user."""
+    chained as the pipeline writes them. 6 users with 3 train, 1 valid and 1 test item each, 8 items, 6 aux
+    nodes, 3 relations, 8-d text vectors."""
 
     def __init__(self, root: Path):
         self.domain = root / "toy"
@@ -206,8 +176,7 @@ def test_load_data(ours):
     assert data.counts == {"user_num": 6, "item_num": 8, "entity_num": 14, "node_num": 20, "relation_num": 7}
     assert data.text_entity_emb[:, 0].tolist() == [float(i) for i in range(14)]   # items, then aux, in id order
     assert data.ui_mat.shape == (6, 8) and data.kg_edges.shape == (32, 3)
-    (valid, valid_seen), (test, test_seen) = data.select_set, data.test_set
-    assert data.select_name == "valid"
+    (valid, valid_seen), (test, test_seen) = data.valid_set, data.test_set
     assert (valid[0], valid_seen[0]) == ([3], [0, 1, 2])                # valid leaves out train items
     assert (test[0], test_seen[0]) == ([4], [0, 1, 2, 3])               # test leaves out train and valid items
 
@@ -252,15 +221,26 @@ def test_mismatch_exit_3_before_anything_is_written(ours, tmp_path, capsys):
 @pytest.mark.parametrize("args, message", [
     (lambda o, c: [str(o.domain), "--profile", "nope", "--embedding", "enc", "--config", c], "프로필 폴더가 없거나"),
     (lambda o, c: [str(o.domain), "--profile", "v1_toy", "--embedding", "nope", "--config", c], "임베딩 폴더가 없거나"),
-    (lambda o, c: [str(o.domain), "--embedding", "enc", "--config", c], "--profile이 필요합니다"),
-    (lambda o, c: o.args(c, "--out", "x"), "--out은 --author-data에만"),
-    (lambda o, c: o.args(c, "--author-data", "x"), "함께 쓸 수 없습니다"),
-    (lambda o, c: ["--author-data", str(o.domain), "--config", c], "--out이 필요합니다"),
 ])
-def test_command_line_errors_exit_2(ours, tmp_path, capsys, args, message):
+def test_missing_folder_exit_2(ours, tmp_path, capsys, args, message):
     config = str(write_config(tmp_path / "toy.json", TOY))
     assert tr.main(args(ours, config) + ["--device", "cpu"]) == 2
     assert message in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("drop", ["--profile", "--embedding", "--config"])
+def test_missing_argument_exit_2(ours, tmp_path, drop):
+    args = ours.args(write_config(tmp_path / "toy.json", TOY))
+    i = args.index(drop)
+    with pytest.raises(SystemExit) as e:                                # argparse: usage message, code 2
+        tr.main(args[:i] + args[i + 2:])
+    assert e.value.code == 2
+
+
+def test_config_error_exit_2(ours, tmp_path, capsys):
+    assert tr.main(ours.args(write_config(tmp_path / "bad.json", {"seed": 1}))) == 2
+    assert "설정 오류: 설정 파일에 빠진 키" in capsys.readouterr().out
+    assert not (ours.domain / "train").exists()
 
 
 def test_prep_version_folder_missing_exit_2(ours, tmp_path, capsys):
@@ -321,6 +301,17 @@ def test_run_record(gpu_packages, ours, tmp_path):
     assert all(0 <= v <= 1 for v in [*meta["valid"].values(), *meta["test"].values()])
 
 
+def test_done_line_takes_the_time_from_the_record(gpu_packages, ours, tmp_path, monkeypatch):
+    """The elapsed minutes in train.log come from meta.json's started and finished (not a second clock)."""
+    times = iter(["2026-11-30T17:55:14+09:00", "2026-11-30T21:54:50+09:00"])
+    monkeypatch.setattr(tr, "now", lambda: next(times))
+    assert tr.main(ours.args(write_config(tmp_path / "toy.json", TOY))) == 0
+    [out] = list((ours.domain / "train").iterdir())
+    meta = json.loads((out / "meta.json").read_text(encoding="utf-8"))
+    assert (meta["started"], meta["finished"]) == ("2026-11-30T17:55:14+09:00", "2026-11-30T21:54:50+09:00")
+    assert (out / "train.log").read_text(encoding="utf-8").rstrip().endswith("3 epochs, 239.6 min")
+
+
 def test_run_that_fails_while_training_stays_incomplete(gpu_packages, ours, tmp_path, monkeypatch):
     def fail(*args, **kwargs):
         raise RuntimeError("out of memory")
@@ -341,31 +332,6 @@ def test_same_seed_same_losses(gpu_packages, tmp_path):
         assert tr.main(o.args(config)) == 0
         outs.append(next((o.domain / "train").iterdir()))
     assert loss_lines(outs[0]) == loss_lines(outs[1])
-
-
-def test_author_run_end_to_end(gpu_packages, tmp_path):
-    """--author-data (check only): the authors' format, the best epoch picked on test as they do."""
-    data = write_author_data(tmp_path / "data")
-    out = tmp_path / "out"
-    assert tr.main(["--author-data", str(data), "--config", str(write_config(tmp_path / "toy.json", TOY)),
-                    "--out", str(out), "--device", "cpu"]) == 0
-    assert sorted(p.name for p in out.iterdir()) == ["best.pth", "tensorboard", "train.log"]
-    log = (out / "train.log").read_text(encoding="utf-8")
-    assert len(loss_lines(out)) == 3 and eval_lines(out, "test") == 3
-    assert "best epoch picked on test" in log and "done: best epoch" in log
-
-
-def test_config_error_exit_2(tmp_path, capsys):
-    bad = write_config(tmp_path / "bad.json", {"seed": 1})
-    assert tr.main(["--author-data", str(tmp_path), "--config", str(bad), "--out", str(tmp_path / "o")]) == 2
-    assert "설정 오류" in capsys.readouterr().out
-
-
-def test_missing_author_data_folder_exit_2(tmp_path, capsys):
-    config = write_config(tmp_path / "c.json", TOY)
-    assert tr.main(["--author-data", str(tmp_path / "nope"), "--config", str(config), "--out", str(tmp_path / "o"),
-                    "--device", "cpu"]) == 2
-    assert "데이터 폴더가 없습니다" in capsys.readouterr().out
 
 
 def test_cuda_missing_exit_2(ours, tmp_path, monkeypatch, capsys):

@@ -11,12 +11,6 @@ training it checks that the embeddings were made from this profile and the profi
 out the user's train and valid items (design chapter 5). Output: data/<domain>/train/<YYYYMMDD-HHMMSS>_<config
 name>/ (design 6.1).
 
-    python train.py --author-data <authors' data folder> --config configs/train/spike.json --out <folder>
-
-Check only, removed before step 5-5: reads the authors' data format (train.txt, test.txt, kg_final.txt,
-user/item/entity_embeddings.npz) and, like the authors, picks the best epoch with test.txt. Reproducing the
-authors' losses shows the computation is still theirs after a change to this file or spike_model.py.
-
 Source: the authors' spike/main.py, config/configurator.py, data_utils/data_handler_kg.py,
 data_utils/datasets_kg.py, trainer/trainer.py (Trainer), trainer/metrics.py and trainer/logger.py (Apache
 License 2.0, LICENSE-SPiKE.txt); the model is in spike_model.py. NOTICE.md lists what changed. Reading the
@@ -24,7 +18,7 @@ data, sampling negatives and evaluating keep the authors' order of operations, s
 in the same order and the losses come out the same.
 
 Output folder: meta.json (inputs and their hashes, config, environment, status, best epoch, valid and test
-results; our data only), train.log (loss per epoch, evaluations), best.pth (best model parameters),
+results), train.log (loss per epoch, evaluations), best.pth (best model parameters),
 tensorboard/.
 
 Exit codes: 0 success, 2 config error (command line, config file, missing folder, no GPU), 3 tracking error
@@ -39,12 +33,10 @@ import json
 import platform
 import random
 import sys
-import time
 from collections import defaultdict
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime
-from os import path
 from pathlib import Path
 
 import numpy as np
@@ -199,9 +191,8 @@ class Data:
     kg_edges: np.ndarray            # [head, tail, relation] rows, both directions
     train_cf: np.ndarray            # [user, item] train pairs
     train_user_dict: dict
-    select_set: tuple               # (answers, items left out) that picks the best epoch
+    valid_set: tuple                # (answers, items left out of the ranking); picks the best epoch
     test_set: tuple
-    select_name: str                # what select_set is, for the log: "valid" (ours) or "test" (the authors')
 
 
 def read_cf(file_name) -> np.ndarray:
@@ -251,29 +242,6 @@ def ui_matrix(train_cf: np.ndarray, n_users: int, n_items: int) -> sp.coo_matrix
     cf_edges = np.array([[u_id, i_id] for u_id, i_id in train_cf])
     vals = [1.] * len(cf_edges)
     return sp.coo_matrix((vals, (cf_edges[:, 0], cf_edges[:, 1])), shape=(n_users, n_items))
-
-
-def load_author_data(folder: Path, device: str) -> Data:
-    """The authors' data folder, read as their DataHandlerKG does: counts from the largest ids in
-    train.txt, test.txt and kg_final.txt, and test.txt both picks the best epoch and is the test."""
-    text_user_emb = torch.from_numpy(sorted_vectors(path.join(folder, "user_embeddings.npz"))).to(device)
-    text_entity_emb = torch.from_numpy(np.concatenate([sorted_vectors(path.join(folder, "item_embeddings.npz")),
-                                                       sorted_vectors(path.join(folder, "entity_embeddings.npz"))],
-                                                      axis=0)).to(device)
-    train_cf = read_cf(path.join(folder, "train.txt"))
-    test_cf = read_cf(path.join(folder, "test.txt"))
-    n_users = max(max(train_cf[:, 0]), max(test_cf[:, 0])) + 1
-    n_items = max(max(train_cf[:, 1]), max(test_cf[:, 1])) + 1
-    train_user_dict, test_user_dict = user_dict(train_cf), user_dict(test_cf)
-
-    triplets = full_kg(np.loadtxt(path.join(folder, "kg_final.txt"), dtype=np.int32))
-    n_entities = max(max(triplets[:, 0]), max(triplets[:, 2])) + 1  # including items
-    counts = {"user_num": int(n_users), "item_num": int(n_items), "entity_num": int(n_entities),
-              "node_num": int(n_entities + n_users), "relation_num": int(max(triplets[:, 1]) + 1)}
-    kg_edges = triplets[:, [0, 2, 1]]                                 # head, tail, relation
-    test_set = (test_user_dict, train_user_dict)
-    return Data(counts, text_user_emb, text_entity_emb, ui_matrix(train_cf, n_users, n_items), kg_edges,
-                train_cf, train_user_dict, select_set=test_set, test_set=test_set, select_name="test")
 
 
 # ---------------------------------------------------------------- our data layout (design chapter 4)
@@ -414,7 +382,7 @@ def load_data(inputs: Inputs, device: str) -> Data:
                 torch.from_numpy(np.concatenate([item_vec, aux_vec], axis=0)).to(device),
                 ui_matrix(split["train"], n_users, n_items), triplets[:, [0, 2, 1]],
                 split["train"], train_user_dict,
-                select_set=(valid_user_dict, train_user_dict), test_set=(test_user_dict, seen), select_name="valid")
+                valid_set=(valid_user_dict, train_user_dict), test_set=(test_user_dict, seen))
 
 
 # ---------------------------------------------------------------- evaluation (authors' metrics.py)
@@ -519,20 +487,19 @@ def fit(cfg: dict, data: Data, out: Path, device: str, log) -> dict:
     optimizer = torch.optim.Adam(model.parameters(), lr=cfg["lr"], weight_decay=cfg["weight_decay"])
     train_loader = tud.DataLoader(TrainDataset(data.train_cf, data.train_user_dict, data.counts["item_num"]),
                                   batch_size=cfg["batch_size"], shuffle=True, num_workers=0)
-    select_loader = tud.DataLoader(EvalDataset(*data.select_set), batch_size=cfg["eval_batch_size"], shuffle=False)
+    valid_loader = tud.DataLoader(EvalDataset(*data.valid_set), batch_size=cfg["eval_batch_size"], shuffle=False)
     test_loader = tud.DataLoader(EvalDataset(*data.test_set), batch_size=cfg["eval_batch_size"], shuffle=False)
     writer = SummaryWriter(log_dir=str(out / "tensorboard"))
 
-    name = data.select_name
     best_metric, best_epoch, best_state, patience_used = -1e9, 0, None, 0
     for epoch in range(cfg["epochs"]):
         train_epoch(model, optimizer, train_loader, epoch, cfg["epochs"], cfg["batch_size"], device, log, writer)
         if epoch % cfg["eval_step"] == 0:
-            result = evaluate(model, select_loader, cfg["topk"], device)
+            result = evaluate(model, valid_loader, cfg["topk"], device)
             for j, k in enumerate(cfg["topk"]):
-                writer.add_scalar(f"recall@{k}/{name}", result["recall"][j], epoch)
-                writer.add_scalar(f"ndcg@{k}/{name}", result["ndcg"][j], epoch)
-            log(f"Epoch {epoch:3d} {name} {format_eval(result, cfg['topk'])}")
+                writer.add_scalar(f"recall@{k}/valid", result["recall"][j], epoch)
+                writer.add_scalar(f"ndcg@{k}/valid", result["ndcg"][j], epoch)
+            log(f"Epoch {epoch:3d} valid {format_eval(result, cfg['topk'])}")
             if result["recall"][0] > best_metric:
                 best_metric, best_epoch, best_state, patience_used = result["recall"][0], epoch, deepcopy(model.state_dict()), 0
                 log("Score increased. Copying the best model ...")
@@ -544,13 +511,13 @@ def fit(cfg: dict, data: Data, out: Path, device: str, log) -> dict:
 
     log(f"Best Epoch {best_epoch}")
     model.load_state_dict(best_state)
-    selected = evaluate(model, select_loader, cfg["topk"], device)
-    log(f"best {name} {format_eval(selected, cfg['topk'])}")
+    valid = evaluate(model, valid_loader, cfg["topk"], device)
+    log(f"best valid {format_eval(valid, cfg['topk'])}")
     test = evaluate(model, test_loader, cfg["topk"], device)
     log(f"best test {format_eval(test, cfg['topk'])}")
     torch.save(best_state, out / "best.pth")
     writer.close()
-    return {"best_epoch": best_epoch, "epochs_run": epoch + 1, name: selected, "test": test}
+    return {"best_epoch": best_epoch, "epochs_run": epoch + 1, "valid": valid, "test": test}
 
 
 # ---------------------------------------------------------------- run record (design 6.2)
@@ -581,35 +548,12 @@ def metric_values(result: dict, topk: list) -> dict:
 
 def parse_args(argv=None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="SPiKE training (the authors' procedure) on data/<domain>")
-    p.add_argument("domain_dir", nargs="?", type=Path, help="domain folder, e.g. data/book")
-    p.add_argument("--profile", help="profile version, e.g. v1_qwen3-4b")
-    p.add_argument("--embedding", help="embedding name (its config file name), e.g. simcse-roberta-large")
+    p.add_argument("domain_dir", type=Path, help="domain folder, e.g. data/book")
+    p.add_argument("--profile", required=True, help="profile version, e.g. v1_qwen3-4b")
+    p.add_argument("--embedding", required=True, help="embedding name (its config file name), e.g. simcse-roberta-large")
     p.add_argument("--config", required=True, type=Path, help="configs/train/<name>.json")
     p.add_argument("--device", default="cuda", help="cuda or cpu (default cuda)")
-    p.add_argument("--author-data", type=Path,
-                   help="check only (removed before step 5-5): the authors' data folder, read as they do")
-    p.add_argument("--out", type=Path, help="output folder, with --author-data only")
     return p.parse_args(argv)
-
-
-def check_arguments(a: argparse.Namespace):
-    """Either our data (domain folder, --profile, --embedding) or --author-data with --out. ValueError."""
-    if a.author_data:
-        if a.domain_dir or a.profile or a.embedding:
-            raise ValueError("--author-data는 도메인 폴더, --profile, --embedding과 함께 쓸 수 없습니다")
-        if not a.out:
-            raise ValueError("--author-data에는 --out이 필요합니다")
-        if not a.author_data.is_dir():
-            raise ValueError(f"데이터 폴더가 없습니다: {a.author_data}")
-        return
-    missing = [name for name, value in (("도메인 폴더", a.domain_dir), ("--profile", a.profile),
-                                        ("--embedding", a.embedding)) if not value]
-    if missing:
-        raise ValueError(f"{', '.join(missing)}이 필요합니다")
-    if a.out:
-        raise ValueError(f"--out은 --author-data에만 씁니다 (출력은 {a.domain_dir / 'train'} 아래)")
-    if a.config.suffix != ".json" or not METHOD_NAME.fullmatch(a.config.stem):
-        raise ValueError(f"설정 파일 이름은 영어 소문자, 숫자, '-'만 쓴 .json이어야 합니다: {a.config.name}")
 
 
 def main(argv=None) -> int:
@@ -618,10 +562,11 @@ def main(argv=None) -> int:
     a = parse_args(argv)
     try:
         cfg = load_config(a.config)
-        check_arguments(a)
+        if a.config.suffix != ".json" or not METHOD_NAME.fullmatch(a.config.stem):
+            raise ValueError(f"설정 파일 이름은 영어 소문자, 숫자, '-'만 쓴 .json이어야 합니다: {a.config.name}")
         if a.device.startswith("cuda") and not torch.cuda.is_available():
             raise ValueError("CUDA를 쓸 수 없습니다 (--device cpu로 실행하거나 GPU를 확인하세요)")
-        inputs = None if a.author_data else find_inputs(a.domain_dir, a.profile, a.embedding)
+        inputs = find_inputs(a.domain_dir, a.profile, a.embedding)
     except ValueError as e:
         print(f"설정 오류: {e}")
         return 2
@@ -629,37 +574,32 @@ def main(argv=None) -> int:
         print(f"추적 오류: {e}")
         return 3
 
-    start = time.monotonic()
     init_seed(cfg["seed"])
-    record = None
-    if a.author_data:
-        data, source, out = load_author_data(a.author_data, a.device), a.author_data, a.out
-    else:
-        try:
-            hashes = check_records(inputs)
-            data = load_data(inputs, a.device)
-        except TrackingError as e:
-            print(f"추적 오류: {e}")
-            return 3
-        source = f"{inputs.prep_dir} + {inputs.emb_dir}"
-        out = a.domain_dir / "train" / f"{datetime.now():%Y%m%d-%H%M%S}_{a.config.stem}"
-        if out.exists():
-            print(f"설정 오류: 실행 폴더가 이미 있습니다: {out}")
-            return 2
-        record = run_record(a, cfg, inputs, hashes, data)
-    out.mkdir(parents=True, exist_ok=True)
-    if record:
-        save_record(out, record)                  # incomplete until training ends (design 6.2)
+    try:
+        hashes = check_records(inputs)
+        data = load_data(inputs, a.device)
+    except TrackingError as e:
+        print(f"추적 오류: {e}")
+        return 3
+    out = a.domain_dir / "train" / f"{datetime.now():%Y%m%d-%H%M%S}_{a.config.stem}"
+    if out.exists():
+        print(f"설정 오류: 실행 폴더가 이미 있습니다: {out}")
+        return 2
+    record = run_record(a, cfg, inputs, hashes, data)
+    out.mkdir(parents=True)
+    save_record(out, record)                      # incomplete until training ends (design 6.2)
     log = Log(out / "train.log")
     log(f"config {a.config}: {json.dumps(cfg)}")
-    log(f"data {source}: {data.counts}, train pairs {len(data.train_cf):,}, best epoch picked on {data.select_name}")
+    log(f"data {inputs.prep_dir} + {inputs.emb_dir}: {data.counts}, train pairs {len(data.train_cf):,}, "
+        f"best epoch picked on valid")
     result = fit(cfg, data, out, a.device, log)
-    if record:
-        record.update(status="done", finished=now(), best_epoch=result["best_epoch"], epochs_run=result["epochs_run"],
-                      valid=metric_values(result["valid"], cfg["topk"]), test=metric_values(result["test"], cfg["topk"]))
-        save_record(out, record)
-    log(f"done: best epoch {result['best_epoch']}, {result['epochs_run']} epochs, "
-        f"{(time.monotonic() - start) / 60:.1f} min")
+    record.update(status="done", finished=now(), best_epoch=result["best_epoch"], epochs_run=result["epochs_run"],
+                  valid=metric_values(result["valid"], cfg["topk"]), test=metric_values(result["test"], cfg["topk"]))
+    save_record(out, record)
+    # Elapsed time from the recorded start and finish, so the log and meta.json agree. (time.monotonic() ran
+    # about 3% slow in WSL2 on the book run: 232.3 min against 239.6 min of wall time.)
+    minutes = (datetime.fromisoformat(record["finished"]) - datetime.fromisoformat(record["started"])).total_seconds() / 60
+    log(f"done: best epoch {result['best_epoch']}, {result['epochs_run']} epochs, {minutes:.1f} min")
     return 0
 
 
