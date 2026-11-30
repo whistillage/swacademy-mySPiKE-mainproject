@@ -32,7 +32,7 @@ mySPiKE/
 
 - Python 3.10 이상. `validate_dataset.py`, `preprocess.py`와 `make_profiles.py`의 원시 프로필 단계는 **표준 라이브러리만** 사용한다 (별도 설치 없이 실행 가능).
 - `make_profiles.py`의 LLM 단계(`item_llm`, `aux_llm`, `user_llm`)는 `openai` 패키지(`requirements.txt`)와 llama.cpp 서버가 필요하다 (아래 「LLM 서버」).
-- `make_embeddings.py`는 `torch`, `transformers`, `numpy`가 필요하다 (`requirements-embed.txt`, 테스트에는 필요 없음). `torch`는 GPU에 맞는 빌드를 먼저 설치한다 (사용: 2.7.1+cu128, `transformers` 5.24.1).
+- `make_embeddings.py`는 `torch`, `transformers`, `numpy`가 필요하다 (`requirements-embed.txt`). 테스트에는 `numpy`만 있으면 되고(`requirements.txt`), `torch`가 없으면 인코더 테스트는 건너뛴다. `torch`는 GPU에 맞는 빌드를 먼저 설치한다 (사용: 2.7.1+cu128, `transformers` 5.24.1).
 - 테스트: 가상환경을 만들고 `pip install -r requirements.txt` 후 `pytest`. LLM 단계 테스트는 가짜 서버를 쓰므로 실제 서버가 없어도 된다.
   ```bash
   python3 -m venv .venv && .venv/bin/pip install -r requirements.txt && .venv/bin/python -m pytest

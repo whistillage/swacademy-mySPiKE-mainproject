@@ -115,12 +115,6 @@ def test_missing_packages(tmp_path, runner, monkeypatch):
         me.check_run(make_run(make_profile(tmp_path), tmp_path / "simcse.json"))
 
 
-def test_not_implemented_yet(tmp_path, monkeypatch):
-    monkeypatch.setattr(me.importlib.util, "find_spec", lambda name: object())   # packages present
-    with pytest.raises(ValueError, match="아직 구현되지 않았습니다"):
-        me.check_run(make_run(make_profile(tmp_path), tmp_path / "simcse.json"))
-
-
 def test_no_heavy_imports_at_module_level():
     """torch / transformers / numpy load only to encode, so the checks and tests run without them."""
     code = "import sys, make_embeddings; print(sorted({'torch', 'transformers', 'numpy'} & set(sys.modules)))"
@@ -146,10 +140,13 @@ def test_main_config_error_exit_2(tmp_path, runner, capsys):
     assert "설정 오류" in capsys.readouterr().out
 
 
-def test_main_not_implemented_exit_2(tmp_path, capsys, monkeypatch):
+def test_main_model_error_exit_2(tmp_path, monkeypatch, capsys):
+    def fail(run):
+        raise me.ModelError("가중치 파일의 해시가 설정과 다릅니다")
+    monkeypatch.setattr(me, "RUNNER", fail)
     monkeypatch.setattr(me.importlib.util, "find_spec", lambda name: object())
     assert cli(make_profile(tmp_path), write_config(tmp_path / "simcse.json", GOOD)) == 2
-    assert "아직 구현되지 않았습니다" in capsys.readouterr().out
+    assert "설정 오류: 가중치 파일의 해시" in capsys.readouterr().out
 
 
 def test_main_tracking_error_exit_3(tmp_path, monkeypatch, capsys):
