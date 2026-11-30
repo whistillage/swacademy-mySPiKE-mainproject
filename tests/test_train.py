@@ -296,11 +296,40 @@ def test_our_run_end_to_end(gpu_packages, ours, tmp_path):
     assert tr.main(ours.args(write_config(tmp_path / "toy.json", TOY))) == 0
     [out] = list((ours.domain / "train").iterdir())                     # data/<domain>/train/<time>_<config>
     assert out.name.endswith("_toy") and len(out.name) == len("20261130-120000_toy")
-    assert sorted(p.name for p in out.iterdir()) == ["best.pth", "tensorboard", "train.log"]
+    assert sorted(p.name for p in out.iterdir()) == ["best.pth", "meta.json", "tensorboard", "train.log"]
     log = (out / "train.log").read_text(encoding="utf-8")
     assert len(loss_lines(out)) == 3 and eval_lines(out, "valid") == 3 and eval_lines(out, "test") == 0
     assert "best epoch picked on valid" in log and "best valid recall [" in log and "best test recall [" in log
     assert torch.load(out / "best.pth")["all_embed"].shape == (20, 8)   # users + items + aux
+
+
+def test_run_record(gpu_packages, ours, tmp_path):
+    """meta.json (design 6.2): what the run read, with which settings, on what, and its results."""
+    assert tr.main(ours.args(write_config(tmp_path / "toy.json", TOY))) == 0
+    [out] = list((ours.domain / "train").iterdir())
+    meta = json.loads((out / "meta.json").read_text(encoding="utf-8"))
+    assert list(meta) == ["domain", "prep_version", "profile_version", "embedding", "config_file", "config", "counts",
+                          "inputs", "env", "status", "started", "finished", "best_epoch", "epochs_run", "valid", "test"]
+    assert (meta["domain"], meta["prep_version"], meta["profile_version"], meta["embedding"]) == ("toy", "v1", "v1_toy", "enc")
+    assert (meta["config_file"], meta["config"]) == ("toy.json", tr.load_config(tmp_path / "toy.json"))
+    assert meta["counts"]["entity_num"] == 14 and meta["inputs"] == tr.check_records(ours.inputs())
+    assert set(meta["env"]) == {"git_commit", "git_dirty", "python", "torch", "torch_geometric", "torch_scatter", "device"}
+    assert meta["env"]["device"] == "cpu" and meta["env"]["torch"] == torch.__version__
+    assert meta["status"] == "done" and meta["finished"] >= meta["started"]
+    assert meta["epochs_run"] == 3 and 0 <= meta["best_epoch"] < 3
+    assert list(meta["valid"]) == ["recall@2", "recall@4", "ndcg@2", "ndcg@4"] and list(meta["test"]) == list(meta["valid"])
+    assert all(0 <= v <= 1 for v in [*meta["valid"].values(), *meta["test"].values()])
+
+
+def test_run_that_fails_while_training_stays_incomplete(gpu_packages, ours, tmp_path, monkeypatch):
+    def fail(*args, **kwargs):
+        raise RuntimeError("out of memory")
+    monkeypatch.setattr(tr, "fit", fail)
+    with pytest.raises(RuntimeError, match="out of memory"):
+        tr.main(ours.args(write_config(tmp_path / "toy.json", TOY)))
+    [out] = list((ours.domain / "train").iterdir())
+    meta = json.loads((out / "meta.json").read_text(encoding="utf-8"))
+    assert (meta["status"], meta["finished"]) == ("incomplete", None) and "best_epoch" not in meta
 
 
 def test_same_seed_same_losses(gpu_packages, tmp_path):

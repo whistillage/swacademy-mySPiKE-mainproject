@@ -23,7 +23,9 @@ License 2.0, LICENSE-SPiKE.txt); the model is in spike_model.py. NOTICE.md lists
 data, sampling negatives and evaluating keep the authors' order of operations, so random numbers are drawn
 in the same order and the losses come out the same.
 
-Output folder: train.log (loss per epoch, evaluations), best.pth (best model parameters), tensorboard/.
+Output folder: meta.json (inputs and their hashes, config, environment, status, best epoch, valid and test
+results; our data only), train.log (loss per epoch, evaluations), best.pth (best model parameters),
+tensorboard/.
 
 Exit codes: 0 success, 2 config error (command line, config file, missing folder, no GPU), 3 tracking error
 (the input records do not match each other or the files).
@@ -34,6 +36,7 @@ Needs requirements-gpu.txt (torch, torch_geometric, torch_scatter, scipy, tensor
 import argparse
 import csv
 import json
+import platform
 import random
 import sys
 import time
@@ -49,7 +52,8 @@ import scipy.sparse as sp
 import torch
 import torch.utils.data as tud
 
-from make_profiles import METHOD_NAME, TrackingError, file_hash, type_ok
+from make_embeddings import device_name, package_version
+from make_profiles import METHOD_NAME, TrackingError, file_hash, git_info, now, type_ok, write_atomic
 
 
 # ---------------------------------------------------------------- config file (design 3.3)
@@ -549,6 +553,30 @@ def fit(cfg: dict, data: Data, out: Path, device: str, log) -> dict:
     return {"best_epoch": best_epoch, "epochs_run": epoch + 1, name: selected, "test": test}
 
 
+# ---------------------------------------------------------------- run record (design 6.2)
+
+def run_record(a: argparse.Namespace, cfg: dict, inputs: Inputs, hashes: dict, data: Data) -> dict:
+    """meta.json of a run as it starts: what it reads, with which settings, on what."""
+    return {
+        "domain": inputs.domain_dir.name, "prep_version": inputs.prep_version,
+        "profile_version": inputs.profile_version, "embedding": inputs.embedding,
+        "config_file": a.config.name, "config": cfg, "counts": data.counts, "inputs": hashes,
+        "env": {**git_info(), "python": platform.python_version(), "torch": package_version("torch"),
+                "torch_geometric": package_version("torch_geometric"),
+                "torch_scatter": package_version("torch_scatter"), "device": device_name(a.device)},
+        "status": "incomplete", "started": now(), "finished": None,
+    }
+
+
+def save_record(out: Path, record: dict):
+    write_atomic(out / "meta.json", json.dumps(record, ensure_ascii=False, indent=2) + "\n")
+
+
+def metric_values(result: dict, topk: list) -> dict:
+    """{"recall@10": ..., ..., "ndcg@40": ...} from evaluate()'s arrays."""
+    return {f"{name}@{k}": float(result[name][j]) for name in ("recall", "ndcg") for j, k in enumerate(topk)}
+
+
 # ---------------------------------------------------------------- driver
 
 def parse_args(argv=None) -> argparse.Namespace:
@@ -603,11 +631,12 @@ def main(argv=None) -> int:
 
     start = time.monotonic()
     init_seed(cfg["seed"])
+    record = None
     if a.author_data:
         data, source, out = load_author_data(a.author_data, a.device), a.author_data, a.out
     else:
         try:
-            check_records(inputs)
+            hashes = check_records(inputs)
             data = load_data(inputs, a.device)
         except TrackingError as e:
             print(f"추적 오류: {e}")
@@ -617,11 +646,18 @@ def main(argv=None) -> int:
         if out.exists():
             print(f"설정 오류: 실행 폴더가 이미 있습니다: {out}")
             return 2
+        record = run_record(a, cfg, inputs, hashes, data)
     out.mkdir(parents=True, exist_ok=True)
+    if record:
+        save_record(out, record)                  # incomplete until training ends (design 6.2)
     log = Log(out / "train.log")
     log(f"config {a.config}: {json.dumps(cfg)}")
     log(f"data {source}: {data.counts}, train pairs {len(data.train_cf):,}, best epoch picked on {data.select_name}")
     result = fit(cfg, data, out, a.device, log)
+    if record:
+        record.update(status="done", finished=now(), best_epoch=result["best_epoch"], epochs_run=result["epochs_run"],
+                      valid=metric_values(result["valid"], cfg["topk"]), test=metric_values(result["test"], cfg["topk"]))
+        save_record(out, record)
     log(f"done: best epoch {result['best_epoch']}, {result['epochs_run']} epochs, "
         f"{(time.monotonic() - start) / 60:.1f} min")
     return 0

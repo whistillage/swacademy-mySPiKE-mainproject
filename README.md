@@ -126,7 +126,8 @@ python tools/check_author_embeddings.py ../SPiKE/spike/datasets/kg/amazon-book_k
 python train.py data/<domain> --profile v1_qwen3-4b --embedding simcse-roberta-large --config configs/train/spike.json
 #   prep 버전은 프로필 meta.json에서 가져온다. 학습 전에 임베딩 -> 프로필 -> prep 기록이 이어지는지 확인한다
 #   valid로 best epoch를 고르고, test는 마지막에 한 번 평가한다 (train·valid 아이템은 순위에서 뺌)
-#   출력: data/<domain>/train/<YYYYMMDD-HHMMSS>_<설정 파일 이름>/ (train.log, best.pth, tensorboard/)
+#   출력: data/<domain>/train/<YYYYMMDD-HHMMSS>_<설정 파일 이름>/ (meta.json, train.log, best.pth, tensorboard/)
+#     meta.json: 입력 버전과 해시, 설정, 환경, 상태(incomplete / done), best epoch, valid·test 결과
 #   종료 코드: 0 성공 / 2 설정 오류 / 3 추적 오류 (입력 기록이 서로 맞지 않음)
 #   확인용 (Step 5-5 전에 지움): 저자 데이터를 저자 방식(test로 고르기)대로 읽어 저자 실행을 재현한다
 #     python train.py --author-data ../SPiKE/spike/datasets/kg/amazon-book_kg --config configs/train/spike.json --out <folder>
