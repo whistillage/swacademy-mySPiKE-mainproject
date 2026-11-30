@@ -19,7 +19,7 @@ mySPiKE/
     └── <domain>/
         ├── raw/            data team submission (5 files)
         ├── prep/<ver>/     preprocessing output
-        └── profile/<ver>_<method>/   profiles + embeddings (Step 3)
+        └── profile/<ver>_<method>/   profiles (Step 3) + embeddings (Step 4)
             ├── raw/        item_raw_profiles.jsonl ...
             ├── llm/        item_llm_log.jsonl, item_llm_profiles.jsonl ...
             ├── meta.json   prep hash, per-stage config / inputs / stats
@@ -55,7 +55,7 @@ LD_LIBRARY_PATH=. ./llama-server -m Qwen3-4B-Q4_K_M.gguf --alias Qwen3-4B --jinj
 - `--jinja`: 모델의 대화 형식을 쓴다. 사고 모드 끄기(`enable_thinking`)가 이것으로 전달된다.
 - **`-c`는 `--parallel` × 설정의 `context_length` 이상.** 슬롯 4개 × 8192 = 32768. 슬롯당 문맥이 `context_length`보다 작으면 시작할 때 멈춘다. `--parallel`은 설정의 `concurrency`와 같게 둔다.
 - 서버 주소는 설정의 `base_url`(`http://localhost:8080/v1`). API 키는 설정의 `api_key_env`가 가리키는 환경변수(`LLAMA_API_KEY`)에서 읽고, 없으면 아무 값을 보낸다 (로컬 서버는 확인하지 않음).
-- book에서 GPU 메모리 약 7.2GB, 아이템 8,475개에 2시간 15분이 걸렸다.
+- book에서 GPU 메모리 약 7.2GB. LLM 세 단계(호출 46,751건)에 약 9시간 40분이 걸렸다 (아이템 8,475개 2시간 15분, aux 23,330개 3시간 20분, 사용자 14,946명 4시간 7분).
 
 ## 사용법
 
@@ -80,6 +80,7 @@ python make_profiles.py data/<domain> --prep v1 --config configs/profile/qwen3-4
 #   종료 코드: 0 성공 / 2 설정 오류 / 3 prep·추적 오류 / 4 미완료 (일부 실패) / 5 서버 오류
 #   완료된 단계는 건너뛴다. 다시 만들려면 출력 파일을 직접 지운다.
 #   LLM 단계가 중간에 멈추거나 미완료로 끝나면 같은 명령으로 다시 실행한다 (성공한 것은 건너뜀).
+#     내용 실패(content_failed)는 같은 seed로 다시 보내므로 대개 다시 실패한다 (설계서 6.5절).
 #   설정이나 프롬프트를 바꾸려면 새 이름의 설정 파일을 만든다 (새 폴더가 생김).
 
 # 저자 book 데이터 -> 명세 형식 5개 파일 (data/book/raw/)
@@ -99,4 +100,5 @@ python tools/make_noisy_book.py data/book/raw data/book_noisy
 | SPiKE_데이터_디렉토리_규약 | data/ 폴더 구조 |
 | SPiKE_데이터_전처리_구현_결과_보고서 | 검증·전처리 구현과 확인 결과 |
 | SPiKE_LLM_프로필_설계서 | Step 3 원시·LLM 프로필 설계 |
+| SPiKE_임베딩_설계서 | Step 4 프로필 텍스트 임베딩 설계 (초안) |
 | SPiKE_개선_사항 | 추후 과제, 알려진 한계, 구축팀 데이터 개선 요청 (계속 갱신) |
