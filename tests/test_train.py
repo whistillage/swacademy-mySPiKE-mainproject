@@ -20,6 +20,7 @@ AUTHOR_BOOK = {"seed": 2020, "lr": 0.0001, "weight_decay": 0.0, "epochs": 500, "
                "text_rho": 0.25, "align_coef": 5.0, "anchor_ratio": 0.1, "num_repeat": 8, "mae_msize": 256}
 TOY = {**AUTHOR_BOOK, "epochs": 3, "batch_size": 4, "eval_step": 1, "topk": [2, 4], "eval_batch_size": 4,
        "embedding_size": 8, "anchor_ratio": 0.5, "num_repeat": 2, "mae_msize": 2}
+NO_TEXT = {"text_rho": 0.0, "align_coef": 0.0}       # the text-free experiment (Step 7)
 
 
 def write_config(path: Path, data) -> Path:
@@ -32,6 +33,10 @@ def write_config(path: Path, data) -> Path:
 
 def test_repo_config_is_the_authors_book_setting():
     assert tr.load_config(ROOT / "configs" / "train" / "spike.json") == AUTHOR_BOOK
+
+
+def test_repo_notext_config_differs_only_in_the_text_weights():
+    assert tr.load_config(ROOT / "configs" / "train" / "spike-notext.json") == {**AUTHOR_BOOK, **NO_TEXT}
 
 
 @pytest.mark.parametrize("data, message", [
@@ -332,6 +337,48 @@ def test_same_seed_same_losses(gpu_packages, tmp_path):
         assert tr.main(o.args(config)) == 0
         outs.append(next((o.domain / "train").iterdir()))
     assert loss_lines(outs[0]) == loss_lines(outs[1])
+
+
+def text_swap_run(ours, cfg: dict, text_seed: int) -> dict:
+    """A toy model whose text vectors are replaced by random ones drawn with text_seed: its generate() output,
+    then one training step's losses and gradients. The weights and the step's random draws do not depend on
+    text_seed."""
+    from spike_model import SPiKE
+    data = tr.load_data(ours.inputs(), "cpu")
+    tr.init_seed(0)
+    model = SPiKE({**cfg, **data.counts, "device": "cpu"}, data)
+    g = torch.Generator().manual_seed(text_seed)
+    model.text_user_emb = torch.rand(model.text_user_emb.shape, generator=g)
+    model.text_entity_emb = torch.rand(model.text_entity_emb.shape, generator=g)
+    model.eval()
+    with torch.no_grad():
+        users, items = model.generate()
+    model.train()
+    tr.init_seed(1)
+    loss, parts = model.cal_loss([torch.tensor([0, 1, 2]), torch.tensor([0, 1, 2]), torch.tensor([5, 6, 7])])
+    loss.backward()
+    return {"users": users, "items": items, "loss": loss.item(), "parts": parts,
+            "grads": {n: p.grad for n, p in model.named_parameters()}}
+
+
+def test_without_text_the_text_vectors_change_nothing(gpu_packages, ours):
+    """text_rho 0 and align_coef 0: recommendations, losses and the gradients of the graph weights are the
+    same for any text vectors, so training never sees the text. The text adapters get zero gradients, and
+    Adam (weight_decay 0) leaves them as they are."""
+    a, b = (text_swap_run(ours, {**TOY, **NO_TEXT}, s) for s in (1, 2))
+    assert torch.equal(a["users"], b["users"]) and torch.equal(a["items"], b["items"])
+    assert a["loss"] == b["loss"] and a["parts"] == b["parts"] and a["parts"]["align_loss"] == 0
+    graph = [n for n in a["grads"] if not n.startswith("gcn.text_")]
+    assert graph == ["all_embed", "gcn.relation_emb", "gcn.W_Q"]
+    assert all(torch.equal(a["grads"][n], b["grads"][n]) for n in graph)
+    assert all(not g.any() for n, g in a["grads"].items() if n.startswith("gcn.text_"))
+
+
+def test_with_text_the_text_vectors_matter(gpu_packages, ours):
+    """The control for the test above: with the authors' weights other text vectors give other results."""
+    a, b = (text_swap_run(ours, TOY, s) for s in (1, 2))
+    assert not torch.equal(a["users"], b["users"]) and a["loss"] != b["loss"]
+    assert any(g.any() for n, g in a["grads"].items() if n.startswith("gcn.text_"))
 
 
 def test_cuda_missing_exit_2(ours, tmp_path, monkeypatch, capsys):
