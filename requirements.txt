@@ -6,6 +6,8 @@
 #
 # make_profiles.py --stage item_llm / aux_llm / user_llm (with a running llama-server):
 openai>=3.60
+# the same stages with the Claude API (a profile config with "backend": "claude"):
+anthropic>=2.16
 #
 # Tests (pytest). numpy: the make_embeddings.py tests write and read .npz files.
 # Tests of the encoder and of train.py are skipped unless requirements-gpu.txt is installed too.

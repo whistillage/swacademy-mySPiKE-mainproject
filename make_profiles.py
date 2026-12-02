@@ -24,7 +24,8 @@ the config keys it used, its input files (and its prompt, or aux_raw's aux_items
 deletes anything (design chapter 10). An unfinished LLM stage resumes from its log.
 
 Standard library only (Python 3.10+) for the raw-profile stages. The LLM stages need openai and a
-llama.cpp llama-server (OpenAI-compatible API).
+llama.cpp llama-server (OpenAI-compatible API), or, with a config of "backend": "claude", the anthropic
+package and the Claude API (design 6.7).
 """
 
 import argparse
@@ -90,31 +91,68 @@ USER_REVIEW_MODES = ("all",)
 METHOD_NAME = re.compile(r"[a-z0-9-]+")   # design 8.1: '_' separates prep version and method
 ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
+# Design 6.7: a config with "backend": "claude" asks the Claude API instead of llama-server. It has its own
+# keys: no server address, context or sampling (current Claude models take no temperature, top_p or seed),
+# but the workspace and the thinking settings. The raw-profile keys are the same.
+CLAUDE = "claude"
+CLAUDE_CONFIG_KEYS = {
+    "backend": str,              # "claude"
+    "seed": int,                 # random selection seed of the raw profiles (design 4.3); not sent to Claude
+    "item_review_cap": int,
+    "aux_item_cap": int,
+    "user_item_cap": int,
+    "user_review_mode": str,
+    "model": str,                # Claude model ID, e.g. claude-haiku-5-5
+    "api_key_env": str,          # name of the environment variable holding the API key, never the key
+    "workspace_env": str,        # name of the environment variable holding the workspace ID; its value may be
+                                 # empty for a key that belongs to one workspace (sent as anthropic-workspace-id)
+    "thinking": str,             # "disabled" or "adaptive"
+    "effort": str,               # output_config.effort
+    "max_tokens": int,           # output cap; an answer that hits it is a failure (design 6.5)
+    "concurrency": int,          # requests in flight (design 6.6)
+    "transient_retries": int,    # connection errors, timeouts, 429, 5xx (design 6.5 ②)
+    "content_retries": int,      # empty, cut-off or refused answers, sent again as they were (design 6.5 ③)
+}
+CLAUDE_THINKING = ("disabled", "adaptive")
+CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+CLAUDE_AT_LEAST_0 = ("item_review_cap", "transient_retries", "content_retries")
+CLAUDE_AT_LEAST_1 = ("aux_item_cap", "user_item_cap", "max_tokens", "concurrency")
+
 
 @dataclass(frozen=True)
 class Settings:
-    """Contents of configs/profile/<method>.json."""
+    """Contents of configs/profile/<method>.json. The fields of the other backend stay None."""
     seed: int
     item_review_cap: int
     aux_item_cap: int
     user_item_cap: int
     user_review_mode: str
     model: str
-    base_url: str
     api_key_env: str
-    context_length: int
-    enable_thinking: bool
-    temperature: float
-    top_p: float
     max_tokens: int
     concurrency: int
     transient_retries: int
     content_retries: int
-    retry_temperature: float
-    retry_top_p: float
+    # llama-server
+    base_url: str | None = None
+    context_length: int | None = None
+    enable_thinking: bool | None = None
+    temperature: float | None = None
+    top_p: float | None = None
+    retry_temperature: float | None = None
+    retry_top_p: float | None = None
+    # Claude API (design 6.7)
+    backend: str | None = None
+    workspace_env: str | None = None
+    thinking: str | None = None
+    effort: str | None = None
+
+    @property
+    def claude(self) -> bool:
+        return self.backend == CLAUDE
 
     def as_dict(self) -> dict:
-        return {k: getattr(self, k) for k in CONFIG_KEYS}
+        return {k: getattr(self, k) for k in (CLAUDE_CONFIG_KEYS if self.claude else CONFIG_KEYS)}
 
 
 def type_ok(value, typ) -> bool:
@@ -140,25 +178,14 @@ def load_settings(path: Path) -> Settings:
         raise ValueError(f"설정 파일이 올바른 JSON이 아닙니다: {path} ({e})") from None
     if not isinstance(data, dict):
         raise ValueError(f"설정 파일은 JSON 객체여야 합니다: {path}")
+    if "backend" in data:
+        if data["backend"] != CLAUDE:
+            raise ValueError(f"설정 키 backend의 값은 {CLAUDE!r}여야 합니다 "
+                             f"(llama-server 설정에는 backend를 쓰지 않습니다): {data['backend']!r}")
+        return claude_settings(data)
 
-    unknown = sorted(set(data) - set(CONFIG_KEYS))
-    missing = [k for k in CONFIG_KEYS if k not in data]
-    if unknown:
-        raise ValueError(f"설정 파일에 알 수 없는 키가 있습니다: {', '.join(unknown)}")
-    if missing:
-        raise ValueError(f"설정 파일에 빠진 키가 있습니다: {', '.join(missing)}")
-    for key, typ in CONFIG_KEYS.items():
-        if not type_ok(data[key], typ):
-            raise ValueError(f"설정 키 {key}의 값은 {typ.__name__}이어야 합니다: {data[key]!r}")
-    data = {k: float(v) if CONFIG_KEYS[k] is float else v for k, v in data.items()}
-
-    for low, keys in ((0, AT_LEAST_0), (1, AT_LEAST_1)):
-        for key in keys:
-            if data[key] < low:
-                raise ValueError(f"설정 키 {key}의 값은 {low} 이상이어야 합니다: {data[key]}")
-    if data["user_review_mode"] not in USER_REVIEW_MODES:
-        raise ValueError(f"설정 키 user_review_mode의 값은 {', '.join(USER_REVIEW_MODES)} 중 하나여야 합니다: "
-                         f"{data['user_review_mode']!r}")
+    data = checked_keys(data, CONFIG_KEYS)
+    checked_ranges(data, AT_LEAST_0, AT_LEAST_1)
     for key in ("top_p", "retry_top_p"):
         if not 0 < data[key] <= 1:
             raise ValueError(f"설정 키 {key}의 값은 0보다 크고 1 이하여야 합니다: {data[key]}")
@@ -172,6 +199,46 @@ def load_settings(path: Path) -> Settings:
         raise ValueError(f"base_url은 http:// 또는 https://로 시작해야 합니다: {data['base_url']}")
     if not ENV_NAME.fullmatch(data["api_key_env"]):
         raise ValueError(f"api_key_env는 환경변수 이름이어야 합니다 (영문, 숫자, '_'): {data['api_key_env']}")
+    return Settings(**data)
+
+
+def checked_keys(data: dict, keys: dict) -> dict:
+    """Every key present, no unknown key, each value of its type. Returns data with float keys as floats."""
+    unknown = sorted(set(data) - set(keys))
+    missing = [k for k in keys if k not in data]
+    if unknown:
+        raise ValueError(f"설정 파일에 알 수 없는 키가 있습니다: {', '.join(unknown)}")
+    if missing:
+        raise ValueError(f"설정 파일에 빠진 키가 있습니다: {', '.join(missing)}")
+    for key, typ in keys.items():
+        if not type_ok(data[key], typ):
+            raise ValueError(f"설정 키 {key}의 값은 {typ.__name__}이어야 합니다: {data[key]!r}")
+    return {k: float(v) if keys[k] is float else v for k, v in data.items()}
+
+
+def checked_ranges(data: dict, at_least_0, at_least_1):
+    for low, keys in ((0, at_least_0), (1, at_least_1)):
+        for key in keys:
+            if data[key] < low:
+                raise ValueError(f"설정 키 {key}의 값은 {low} 이상이어야 합니다: {data[key]}")
+    if data["user_review_mode"] not in USER_REVIEW_MODES:
+        raise ValueError(f"설정 키 user_review_mode의 값은 {', '.join(USER_REVIEW_MODES)} 중 하나여야 합니다: "
+                         f"{data['user_review_mode']!r}")
+
+
+def claude_settings(data: dict) -> Settings:
+    """Design 6.7: a Claude API config. Raises ValueError with a message for the user."""
+    data = checked_keys(data, CLAUDE_CONFIG_KEYS)
+    checked_ranges(data, CLAUDE_AT_LEAST_0, CLAUDE_AT_LEAST_1)
+    if not data["model"].strip():
+        raise ValueError("설정 키 model의 값이 비어 있습니다")
+    for key in ("api_key_env", "workspace_env"):
+        if not ENV_NAME.fullmatch(data[key]):
+            raise ValueError(f"{key}는 환경변수 이름이어야 합니다 (영문, 숫자, '_'): {data[key]}")
+    if data["thinking"] not in CLAUDE_THINKING:
+        raise ValueError(f"설정 키 thinking의 값은 {', '.join(CLAUDE_THINKING)} 중 하나여야 합니다: {data['thinking']!r}")
+    if data["effort"] not in CLAUDE_EFFORTS:
+        raise ValueError(f"설정 키 effort의 값은 {', '.join(CLAUDE_EFFORTS)} 중 하나여야 합니다: {data['effort']!r}")
     return Settings(**data)
 
 
@@ -614,9 +681,43 @@ def read_api_key(settings: Settings) -> str:
 
 def make_client(settings: Settings, http_client=None):
     """One client per run. The SDK's own retries are off; design 6.5 retries are done by hand."""
+    if settings.claude:
+        return make_claude_client(settings, http_client)
     import openai
     return openai.AsyncOpenAI(api_key=read_api_key(settings), base_url=settings.base_url, max_retries=0,
                               timeout=SERVER_TIMEOUT, http_client=http_client)
+
+
+def make_claude_client(settings: Settings, http_client=None):
+    """Design 6.7. The key and the workspace ID come only from the environment. A workspace ID, when set, is
+    sent as the anthropic-workspace-id header, which a key not tied to one workspace needs."""
+    import anthropic
+    workspace = os.environ.get(settings.workspace_env)
+    headers = {"anthropic-workspace-id": workspace} if workspace else None
+    return anthropic.AsyncAnthropic(api_key=os.environ.get(settings.api_key_env), max_retries=0,
+                                    timeout=SERVER_TIMEOUT, default_headers=headers, http_client=http_client)
+
+
+def llm_package(settings: Settings) -> str:
+    return "anthropic" if settings.claude else "openai"
+
+
+def require_llm_package(settings: Settings):
+    """The LLM stages need the backend's client package; the Claude API also its key in the environment
+    (design 6.6, 6.7). Raises ValueError."""
+    name = llm_package(settings)
+    try:
+        __import__(name)
+    except ImportError:
+        raise ValueError(f"LLM 단계에는 {name} 패키지가 필요합니다: pip install -r requirements.txt") from None
+    if settings.claude and not os.environ.get(settings.api_key_env):
+        raise ValueError(f"환경변수 {settings.api_key_env}에 Claude API 키가 없습니다 (README 「Claude API」)")
+
+
+def llm_package_version(settings: Settings) -> dict:
+    """{package: version} of the backend's client, for meta.json."""
+    name = llm_package(settings)
+    return {name: __import__(name).__version__}
 
 
 async def guarded(request, what: str):
@@ -631,6 +732,21 @@ async def guarded(request, what: str):
             raise TransientError(f"{what}: HTTP {e.status_code}") from None
         raise ServerError(f"{what}: HTTP {e.status_code} {e.message} "
                           f"(llama.cpp 서버인지, base_url·API 키·문맥 길이 설정을 확인하세요)") from None
+
+
+async def guarded_claude(request, what: str):
+    """guarded for the Claude API (design 6.7): connection errors, timeouts, 429 (rate limit) and 5xx
+    (529 overloaded included) are transient; any other refusal stops the stage."""
+    import anthropic
+    try:
+        return await request
+    except anthropic.APIConnectionError as e:   # APITimeoutError is a subclass
+        raise TransientError(f"{what}: {type(e).__name__}: {e}") from None
+    except anthropic.APIStatusError as e:
+        if e.status_code == 429 or e.status_code >= 500:
+            raise TransientError(f"{what}: HTTP {e.status_code}") from None
+        raise ServerError(f"{what}: HTTP {e.status_code} {e.message} "
+                          f"(API 키, 워크스페이스, 모델 이름을 확인하세요)") from None
 
 
 def chat_messages(prompt: str, raw_profile: str) -> list:
@@ -786,7 +902,11 @@ async def generate(client, settings: Settings, prompt: str, raw_profile: str, re
     - empty answer or finish_reason other than "stop" (6.5 ③): up to content_retries more attempts at
       retry_temperature and retry_top_p, then content_failed
     - prompt token mismatch (6.4 rule 2) or a refused request: TokenMismatch / ServerError, the stage stops
+
+    A Claude API config goes to generate_claude (design 6.7).
     """
+    if settings.claude:
+        return await generate_claude(client, settings, prompt, raw_profile, sleep)
     messages = chat_messages(prompt, raw_profile)
     retries = 0
 
@@ -852,6 +972,52 @@ async def generate(client, settings: Settings, prompt: str, raw_profile: str, re
     return outcome("content_failed", error=f"재시도 {settings.content_retries}번 후에도 내용 실패: {reason}", **answer)
 
 
+def claude_request(settings: Settings, prompt: str, raw_profile: str) -> dict:
+    """Design 6.7: as 6.2, the kind's prompt as the system prompt and the raw profile as the user message.
+    No temperature, top_p or seed: current Claude models take none."""
+    return dict(model=settings.model, max_tokens=settings.max_tokens, system=prompt,
+                messages=[{"role": "user", "content": raw_profile}],
+                thinking={"type": settings.thinking}, output_config={"effort": settings.effort})
+
+
+async def generate_claude(client, settings: Settings, prompt: str, raw_profile: str, sleep=asyncio.sleep) -> Outcome:
+    """Design 6.7 for one entity, as generate but without the token pre-check (a Claude context holds any raw
+    profile many times over, so nothing is trimmed) and without sampling settings (a content retry sends the
+    same request again). stop_reason end_turn with text is a success; max_tokens, refusal or an empty answer
+    is a content failure. prompt_tokens and completion_tokens are the API's usage counts."""
+    retries = 0
+
+    async def with_retries(make_request):
+        nonlocal retries
+        for n in range(settings.transient_retries + 1):
+            try:
+                return await make_request()
+            except TransientError:
+                if n == settings.transient_retries:
+                    raise
+                retries += 1
+                await sleep(min(2.0 ** n, BACKOFF_CAP))
+
+    def outcome(status, **fields) -> Outcome:
+        empty = dict(attempt=0, temperature=None, top_p=None, seed=None, finish_reason=None, prompt_tokens=None,
+                     completion_tokens=None, trimmed=False, text=None, error=None)
+        return Outcome(status=status, transient_retries=retries, **{**empty, **fields})
+
+    request = claude_request(settings, prompt, raw_profile)
+    for attempt in range(1, settings.content_retries + 2):
+        try:
+            response = await with_retries(lambda: guarded_claude(client.messages.create(**request), "/v1/messages"))
+        except TransientError as e:
+            return outcome("transient_failed", attempt=attempt, error=str(e))
+        text = "".join(block.text for block in response.content if block.type == "text").strip()
+        answer = dict(attempt=attempt, finish_reason=response.stop_reason, prompt_tokens=response.usage.input_tokens,
+                      completion_tokens=response.usage.output_tokens, text=text)
+        if response.stop_reason == "end_turn" and text:
+            return outcome("ok", **answer)
+    reason = "빈 응답" if not text else f"stop_reason={response.stop_reason}"
+    return outcome("content_failed", error=f"재시도 {settings.content_retries}번 후에도 내용 실패: {reason}", **answer)
+
+
 # ---------------------------------------------------------------- output and tracking
 
 class TrackingError(Exception):
@@ -877,6 +1043,16 @@ STAGE_CONFIG_KEYS = {
     "user_raw": ("seed", "user_item_cap", "user_review_mode"),
     "user_llm": LLM_CONFIG_KEYS,
 }
+# Design 6.7: the Claude API keys that change what the model writes. api_key_env, workspace_env, concurrency
+# and transient_retries only change how the API is reached, and seed is not sent to Claude.
+CLAUDE_LLM_CONFIG_KEYS = ("backend", "model", "thinking", "effort", "max_tokens", "content_retries")
+
+
+def stage_config(stage: str, settings: Settings) -> dict:
+    """The config values a stage depends on, recorded and compared (design chapter 10)."""
+    keys = CLAUDE_LLM_CONFIG_KEYS if settings.claude and stage in LLM_STAGES else STAGE_CONFIG_KEYS[stage]
+    values = settings.as_dict()
+    return {k: values[k] for k in keys}
 
 ITEM_RAW_INPUTS = ("item_list.csv", "aux_list.csv", "user_list.csv", "relation_list.csv", "kg.csv",
                    "train.txt", "interactions.jsonl")
@@ -1025,7 +1201,7 @@ def run_item_raw(run: "Run"):
     stage, output = "item_raw", run.out_dir / ITEM_RAW_FILE
     log = Log(run.out_dir / "profile.log", stage)
     meta = open_meta(run)
-    config = {k: run.settings.as_dict()[k] for k in STAGE_CONFIG_KEYS[stage]}
+    config = stage_config(stage, run.settings)
     inputs = {f"prep/{run.prep_version}/{name}": file_hash(run.prep_dir / name) for name in ITEM_RAW_INPUTS}
 
     if output.exists():
@@ -1102,7 +1278,7 @@ def run_raw_from_item_llm(run: "Run", stage: str, output_file: Path, prep_inputs
     meta = open_meta(run)
     item_llm = run.out_dir / ITEM_LLM_FILE
     item_llm_hash = finished_source(meta, "item_llm", item_llm)
-    config = {k: run.settings.as_dict()[k] for k in STAGE_CONFIG_KEYS[stage]}
+    config = stage_config(stage, run.settings)
     inputs = {f"prep/{run.prep_version}/{name}": file_hash(run.prep_dir / name) for name in prep_inputs}
     inputs[ITEM_LLM_FILE.as_posix()] = item_llm_hash
 
@@ -1197,11 +1373,6 @@ def text_hash(text: str) -> str:
     return "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def openai_version() -> str:
-    import openai
-    return openai.__version__
-
-
 def latest_log_lines(path: Path, idx_key: str, raw_hashes: list) -> dict:
     """Design 6.6: per entity, the latest log line made from its current raw profile. A success is never
     replaced. Lines made from another raw profile (raw_sha256 differs) do not count, and neither does a
@@ -1271,7 +1442,9 @@ def llm_stats(latest: dict, n: int, kind: str) -> dict:
 async def server_info(client, settings: Settings) -> dict:
     """What the server runs, checked before any request: the model must be the config's model (llama-server
     names it by --alias), and the context of one slot must hold context_length tokens. /props is
-    llama-server's; when it is missing nothing more is checked."""
+    llama-server's; when it is missing nothing more is checked. Claude API: claude_server_info."""
+    if settings.claude:
+        return await claude_server_info(client, settings)
     try:
         models = await guarded(client.get("/models", cast_to=object), "/v1/models")
         try:
@@ -1292,6 +1465,16 @@ async def server_info(client, settings: Settings) -> dict:
         raise ServerError(f"서버의 슬롯당 문맥 길이 {info['n_ctx']}가 설정의 context_length {settings.context_length}"
                           f"보다 작습니다 (llama-server -c를 --parallel 수 × {settings.context_length} 이상으로)")
     return info
+
+
+async def claude_server_info(client, settings: Settings) -> dict:
+    """Design 6.7: one free request (the model's entry in /v1/models) checks the key, the workspace and the
+    model before any profile request. A refusal stops the stage like a wrong llama-server does."""
+    try:
+        model = await guarded_claude(client.models.retrieve(settings.model), "/v1/models")
+    except TransientError as e:
+        raise ServerError(f"Claude API에 연결할 수 없습니다: {e}") from None
+    return {"api": "claude", "models": [model.id], "display_name": model.display_name, "total_slots": None}
 
 
 async def run_requests(client, settings: Settings, prompt: str, todo: list, idx_key: str, raw_hashes: list,
@@ -1341,7 +1524,7 @@ async def run_llm_stage(run: "Run", stage: str, http_client=None, sleep=asyncio.
     meta = open_meta(run)
 
     raw_hash = finished_source(meta, source, raw_path)
-    config ={k: run.settings.as_dict()[k] for k in STAGE_CONFIG_KEYS[stage]}
+    config = stage_config(stage, run.settings)
     prompt = load_prompts(run.domain_dir.name)[kind]
     inputs = {f"raw/{raw_path.name}": raw_hash}
     record = meta["stages"].get(stage)
@@ -1377,13 +1560,13 @@ async def run_llm_stage(run: "Run", stage: str, http_client=None, sleep=asyncio.
             server = await server_info(client, run.settings)
             record = {"status": "incomplete", "started": record["started"] if record else now(), "finished": None,
                       "config": config, "prompt": prompt, "inputs": inputs,
-                      "env": {**git_info(), "openai": openai_version(), "server": server}}
+                      "env": {**git_info(), **llm_package_version(run.settings), "server": server}}
             meta["stages"][stage] = record
             save_meta(run, meta)
             slots = server["total_slots"]
             log(f"시작: {raw_path} -> {log_path}, 대상 {len(todo):,}개 (이미 성공 {len(rows) - len(todo):,}개), "
                 f"동시 요청 {run.settings.concurrency}" + (f" (서버 슬롯 {slots})" if slots is not None else ""))
-            if kind in REVIEW_KINDS and any("review_spans" not in row for row in todo):
+            if not run.settings.claude and kind in REVIEW_KINDS and any("review_spans" not in row for row in todo):
                 log(f"주의: {raw_path.name}에 review_spans가 없어 긴 입력의 리뷰를 줄일 수 없습니다 "
                     f"(too_long이 됨). 줄이려면 원시 프로필을 지우고 {source}를 다시 실행하세요")
             await run_requests(client, run.settings, prompt, todo, idx_key, raw_hashes, latest, log_path, log, sleep)
@@ -1477,10 +1660,7 @@ def check_run(run: Run):
     if missing:
         raise ValueError(f"아직 구현되지 않은 단계입니다: {', '.join(missing)}")
     if any(stage in LLM_STAGES for stage in stages):
-        try:
-            import openai  # noqa: F401
-        except ImportError:
-            raise ValueError("LLM 단계에는 openai 패키지가 필요합니다: pip install -r requirements.txt") from None
+        require_llm_package(run.settings)
     if any(stage in LLM_STAGES or stage == "aux_raw" for stage in stages):   # aux_raw: aux_items_word (generalization 4.1)
         load_prompts(run.domain_dir.name)
 

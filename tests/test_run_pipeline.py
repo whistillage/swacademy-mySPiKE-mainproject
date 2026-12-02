@@ -187,6 +187,36 @@ def test_a_failing_step_stops_with_its_exit_code(shop, capsys):
     assert "프롬프트가 기록과 다릅니다" in out and "프로필에서 멈췄습니다 (종료 코드 3)" in out
 
 
+def claude_config(shop: Shop) -> Path:
+    """A Claude API profile config (LLM profile design 6.7) beside the train config."""
+    from test_make_profiles_claude import CLAUDE
+    path = shop.domain.parent.parent / "configs" / "claude-haiku-5-5.json"
+    path.write_text(json.dumps(CLAUDE.as_dict()), encoding="utf-8")
+    return path
+
+
+def test_claude_profiles_run_through_in_one_command(shop, capsys, monkeypatch):
+    """With the Claude API no local server holds the GPU, so the server check is skipped and one command
+    goes from raw/ to the trained model."""
+    from test_make_profiles_claude import FakeClaude
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.setenv("ANTHROPIC_WORKSPACE_ID", "")
+    shop.server = FakeClaude()                       # the Shop's client hook sends every request here
+    assert shop.cli("--profile-config", str(claude_config(shop))) == 0
+    out = capsys.readouterr().out
+    assert "(3) LLM 서버 확인: Claude API를 써서 건너뜁니다" in out and "(6) 요약" in out
+    [run] = shop.runs()
+    assert read_json(run / "meta.json")["profile_version"] == "v1_claude-haiku-5-5"
+    assert len(shop.server.bodies()) == 8 + 3 + 6   # items, aux, users
+
+
+def test_claude_profiles_need_the_key(shop, capsys, monkeypatch):
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    assert shop.cli("--profile-config", str(claude_config(shop))) == rp.EXIT_CHECK
+    out = capsys.readouterr().out
+    assert "준비 확인 실패" in out and "ANTHROPIC_API_KEY에 Claude API 키가 없습니다" in out and shop.made() == []
+
+
 def test_server_answer_with_an_error_still_counts_as_on(monkeypatch):
     """Any HTTP answer means something holds the port (and likely the GPU)."""
     settings = mp.load_settings(rp.DEFAULT_PROFILE_CONFIG)

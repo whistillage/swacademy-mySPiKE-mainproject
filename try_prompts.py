@@ -2,11 +2,12 @@
 
     python try_prompts.py data/<domain> --prep v1 [--config configs/profile/qwen3-4b.json] [--n 10] [--seed 0]
 
-Picks n items, n aux and n users at random (--seed) and asks the running llama-server for their LLM
-profiles through make_profiles.py's own code: the same raw profile texts, prompts, settings and requests as
-the full run. Aux and user inputs hold item LLM profiles, so the items they use (at most the config's caps
-each, picked by the raw profile code itself) are generated as well; an aux or user whose item failed is
-skipped. Nothing is written under profile/. The trial goes to data/<domain>/prompt_trial/<YYYYMMDD-HHMMSS>/:
+Picks n items, n aux and n users at random (--seed) and asks the running llama-server (or the Claude API, with
+a Claude config) for their LLM profiles through make_profiles.py's own code: the same raw profile texts,
+prompts, settings and requests as the full run. Aux and user inputs hold item LLM profiles, so the items they
+use (at most the config's caps each, picked by the raw profile code itself) are generated as well; an aux or
+user whose item failed is skipped. Nothing is written under profile/. The trial goes to
+data/<domain>/prompt_trial/<YYYYMMDD-HHMMSS>/:
 
     trial.md      to read: per kind the prompt, then each picked entity's input and output
     trial.jsonl   one line per generated entity: kind, idx, id, picked, input, and the outcome of
@@ -224,7 +225,7 @@ async def run_trial(trial: Trial, settings: mp.Settings, prompts: dict, prep: mp
             "config": s.as_dict(), "prompts": {k: prompts[k] for k in KINDS}, "aux_items_word": word,
             "n": trial.n, "seed": trial.seed, "picked": {k: [entity_id(prep, k, i) for i in picked[k]] for k in KINDS},
             "items_for_inputs": [prep.item_ids[e.idx] for e in by_kind["item"] if not e.picked],
-            "stats": stats, "env": {**mp.git_info(), "openai": mp.openai_version(), "server": server},
+            "stats": stats, "env": {**mp.git_info(), **mp.llm_package_version(s), "server": server},
             "started": started, "finished": mp.now()}
     (out / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     (out / "trial.md").write_text(trial_md(trial, prep, prompts, word, by_kind, stats, server, started),
@@ -253,10 +254,7 @@ def main(argv=None) -> int:
         settings = mp.load_settings(trial.config_path)
         if not (trial.prep_dir / "meta.json").is_file():
             raise ValueError(f"prep 폴더가 없거나 meta.json이 없습니다: {trial.prep_dir}")
-        try:
-            import openai  # noqa: F401
-        except ImportError:
-            raise ValueError("openai 패키지가 필요합니다: pip install -r requirements.txt") from None
+        mp.require_llm_package(settings)
         prompts = mp.load_prompts(trial.domain_dir.name)
     except ValueError as e:
         print(f"설정 오류: {e}")

@@ -15,7 +15,7 @@ mySPiKE/
 ├── spike_model.py          the SPiKE model (from the authors' code, NOTICE.md)
 ├── run_pipeline.py         one command: raw/ -> prep -> profiles -> embeddings -> training (Step 6)
 ├── try_prompts.py          try prompts/<domain>.json on a few entities -> prompt_trial/<time>/ (Step 6)
-├── configs/profile/        one JSON file per profile method, e.g. qwen3-4b.json
+├── configs/profile/        one JSON file per profile method, e.g. qwen3-4b.json, claude-haiku-5-5.json
 ├── configs/embedding/      one JSON file per text encoder, e.g. simcse-roberta-large.json
 ├── configs/train/          one JSON file per training setting, e.g. spike.json (the authors' values)
 ├── prompts/                domain files: LLM prompts per domain, e.g. book.json (_sample.json: template)
@@ -45,11 +45,11 @@ Python 3.10 이상. 패키지 파일은 두 개다: `requirements.txt`(가벼운
 | 실행하는 것 | 필요한 패키지 |
 |---|---|
 | `validate_dataset.py`, `preprocess.py`, `make_profiles.py`의 원시 프로필 단계(`item_raw`, `aux_raw`, `user_raw`), `tools/convert_book.py`, `tools/make_noisy_book.py` | 없음 (표준 라이브러리만) |
-| `make_profiles.py`의 LLM 단계(`item_llm`, `aux_llm`, `user_llm`) | `openai` (`requirements.txt`) + llama.cpp 서버 (아래 「LLM 서버」) |
+| `make_profiles.py`의 LLM 단계(`item_llm`, `aux_llm`, `user_llm`) | `openai` (`requirements.txt`) + llama.cpp 서버 (아래 「LLM 서버」), 또는 Claude 설정이면 `anthropic` + API 키 (아래 「Claude API」) |
 | `make_embeddings.py`, `tools/check_author_embeddings.py` | `torch`, `transformers`, `numpy` (`requirements-gpu.txt`) |
 | `train.py` | `torch`, `torch_geometric`, `torch_scatter`, `scipy`, `numpy`, `tensorboard` (`requirements-gpu.txt`) |
 | `run_pipeline.py` | 위 모두 (`requirements.txt` + `requirements-gpu.txt`). 시작 전에 8개 패키지를 한 번에 확인한다 |
-| `try_prompts.py` | `openai` + llama.cpp 서버 |
+| `try_prompts.py` | `openai` + llama.cpp 서버, 또는 `anthropic` + API 키 |
 | 테스트 (`pytest`) | `pytest`, `numpy` (`requirements.txt`). torch가 없으면 인코더·학습 테스트는 건너뛴다 |
 
 - `torch`는 GPU에 맞는 빌드를 먼저 설치한다 (사용: 2.7.1+cu128). `torch_scatter`는 그 torch·CUDA 버전용 휠을 PyG 휠 저장소(data.pyg.org/whl)에서 받는다 (사용: 2.1.2+pt27cu128).
@@ -80,6 +80,24 @@ LD_LIBRARY_PATH=. ./llama-server -m Qwen3-4B-Q4_K_M.gguf --alias Qwen3-4B --jinj
 - 서버 주소는 설정의 `base_url`(`http://localhost:8080/v1`). API 키는 설정의 `api_key_env`가 가리키는 환경변수(`LLAMA_API_KEY`)에서 읽고, 없으면 아무 값을 보낸다 (로컬 서버는 확인하지 않음).
 - book에서 GPU 메모리 약 7.2GB. LLM 세 단계(호출 46,751건)에 약 9시간 40분이 걸렸다 (아이템 8,475개 2시간 15분, aux 23,330개 3시간 20분, 사용자 14,946명 4시간 7분).
 - temperature 0, 같은 seed여도 결과는 실행마다 다르다. 같은 입력의 book 아이템 68개를 다시 만들었더니 글자까지 같은 것은 9개였다 (「개선 사항」 4.12절). 그래서 만든 프로필은 다시 만들지 않고 재사용한다.
+
+## Claude API
+
+LLM 단계는 llama-server 대신 Claude API로도 만들 수 있다 (「LLM 프로필 설계서」 6.7절). 설정 파일에 `"backend": "claude"`가 있으면 그렇게 한다 (`configs/profile/claude-haiku-5-5.json`). 로컬 서버가 GPU를 쓰지 않으므로 `run_pipeline.py`는 서버 확인을 건너뛰고 한 명령으로 학습까지 간다.
+
+```bash
+pip install -r requirements.txt              # anthropic 포함
+# 키는 저장소 밖 파일에 두고(예: ~/.config/anthropic/env, chmod 600) 실행 전에 읽는다. 파일 내용:
+#   export ANTHROPIC_API_KEY=...
+#   export ANTHROPIC_WORKSPACE_ID=wrkspc_...   # 워크스페이스에 묶이지 않은 키일 때만
+. ~/.config/anthropic/env
+python try_prompts.py data/<domain> --prep v1 --config configs/profile/claude-haiku-5-5.json --n 3
+python run_pipeline.py data/<domain> --profile-config configs/profile/claude-haiku-5-5.json
+```
+
+- 설정 파일에는 환경변수 이름만 있다. 키를 설정 파일이나 저장소에 넣지 않는다. 키가 없으면 시작 전에 멈춘다 (종료 코드 2).
+- 출력 폴더는 `profile/<prep 버전>_claude-haiku-5-5/`이다.
+- interior 다이닝 v2로 시험 생성한 34개는 모두 성공했다. v3 전체(약 5만 2천 개)의 비용 추정은 약 $13이다. 동시 요청 64개는 계정의 분당 한도 안이다.
 
 ## 텍스트 인코더
 

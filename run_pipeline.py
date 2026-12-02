@@ -10,9 +10,10 @@ has a default. Steps (design 5.2), each skipped when it is already done:
 
     0 check       everything the steps need, before anything is made (design 5.3)
     1 prep        preprocess.py --version <prep>. An existing prep must come from the current raw/ files
-    2 profiles    make_profiles.py --stage all (the LLM stages need a running llama-server)
+    2 profiles    make_profiles.py --stage all (the LLM stages need a running llama-server, or the Claude API
+                  with a profile config of "backend": "claude", LLM profile design 6.7)
     3 server      stops while the LLM server still answers: the GPU cannot hold it together with the
-                  encoder or the model. Turn it off and run the same command again
+                  encoder or the model. Turn it off and run the same command again. Skipped with the Claude API
     4 embeddings  make_embeddings.py
     5 training    train.py, unless a finished run with the same inputs and config already exists
     6 summary     the training folder and its valid / test results
@@ -145,6 +146,10 @@ def check(p: Pipeline) -> mp.Settings:
         raise ValueError(f"패키지가 없습니다: {', '.join(missing)} (pip install -r requirements.txt -r requirements-gpu.txt)")
     mp.load_prompts(p.domain)
     settings = checked_config(p.profile_config, mp.load_settings)
+    try:
+        mp.require_llm_package(settings)    # the Claude API: anthropic and the key (LLM profile design 6.7)
+    except ValueError as e:
+        raise ValueError(f"{p.profile_config}: {e}") from None
     checked_config(p.embedding_config, me.load_settings)
     import train                      # imports torch, so only after the package check
     checked_config(p.train_config, train.load_config)
@@ -268,11 +273,14 @@ def main(argv=None) -> int:
     if code:
         return stopped("프로필", code)
 
-    say(f"(3) LLM 서버 확인: {settings.base_url}")
-    if llm_server_answers(settings):
-        say("LLM 서버가 아직 켜져 있습니다. GPU 메모리가 모자라 임베딩·학습과 함께 돌릴 수 없으니, 서버를 끄고 "
-            "같은 명령을 다시 실행하세요 (끝난 단계는 건너뜁니다)")
-        return EXIT_SERVER_ON
+    if settings.claude:
+        say("(3) LLM 서버 확인: Claude API를 써서 건너뜁니다")
+    else:
+        say(f"(3) LLM 서버 확인: {settings.base_url}")
+        if llm_server_answers(settings):
+            say("LLM 서버가 아직 켜져 있습니다. GPU 메모리가 모자라 임베딩·학습과 함께 돌릴 수 없으니, 서버를 끄고 "
+                "같은 명령을 다시 실행하세요 (끝난 단계는 건너뜁니다)")
+            return EXIT_SERVER_ON
 
     say(f"(4) 임베딩: {p.embedding}")
     code = me.main([str(p.domain_dir), "--profile", p.profile_version, "--config", str(p.embedding_config)])
