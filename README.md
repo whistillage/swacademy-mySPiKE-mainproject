@@ -149,10 +149,10 @@ R@20이 저자 재실행보다 8.8% 낮다. 다만 아래처럼 조건이 달라
 | 파일 | 누가 | 내용 |
 |---|---|---|
 | `data/<domain>/raw/` 5개 파일 | 구축팀 | 「데이터 명세서」의 형식. 데이터 카드 같은 설명 파일은 `raw/` 밖 `data/<domain>/`에 둔다 |
-| `prompts/<domain>.json` | 도메인 담당자 (알고리즘 파트 검토) | `prompts/_sample.json`을 복사해 LLM 프롬프트 3개(`item`, `aux`, `user`)를 쓴다. 선택으로 `aux_items_word`(aux 원시 프로필 첫 줄 `... associated with the following <단어>:`의 단어, 기본 `works`) |
+| `prompts/<domain>.json` | 도메인 담당자 (알고리즘 파트 검토) | `prompts/_sample.json`을 복사해 LLM 프롬프트 3개(`item`, `aux`, `user`)를 쓴다. 선택으로 `aux_items_word`(aux 원시 프로필 첫 줄 `... associated with the following <단어>:`의 단어, 기본 `works`), `input_language`(`en` 기본 / `ko`, 아래) |
 
 - 도메인 이름(`<domain>`)은 영어 소문자, 숫자, `_`만 쓰고 `_`로 시작하지 않는다.
-- 데이터는 지금 영어만 지원한다. 리뷰나 아이템 이름의 10% 이상에 한글이 있으면 파이프라인이 시작 전에 멈춘다.
+- 리뷰나 아이템 이름의 10% 이상에 한글이 있으면 한국어 데이터로 보고 파이프라인이 시작 전에 멈춘다. 한국어 데이터는 도메인 파일에 `"input_language": "ko"`를 적고 Claude 프로필 설정(`configs/profile/claude-haiku-5-5.json`)으로 돌린다. 프롬프트에 영어로 답하라고 적어, 프로필(그리고 영어 인코더가 읽는 글)은 영어로 만든다 (「도메인 일반화 설계서」 7.2절).
 
 **순서**
 
@@ -172,7 +172,7 @@ python run_pipeline.py data/<domain>                 # 5. 서버를 끄고 같�
 | 전처리 분할·필터 | 7:1:2, 사용자 최소 5건 | 도메인에 다른 기준이 필요할 때 | `preprocess.py`를 새 버전으로 직접 실행하고 `run_pipeline.py --prep <버전>` |
 | 프로필 설정 | `configs/profile/qwen3-4b.json` | 다른 LLM, 상한 실험 | `--profile-config` |
 | 인코더 | `configs/embedding/simcse-roberta-large.json` | 한국어 도메인 (아직 지원하지 않음) | `--embedding-config` |
-| 학습 설정 | `configs/train/spike.json` (저자 값) | Step 7에서 도메인에 맞게 조정한 값 | `--train-config` |
+| 학습 설정 | `configs/train/spike.json` (저자 값) | Step 7에서 도메인에 맞게 조정한 값. 예: `spike-small.json`(train 쌍이 수백 개인 아주 작은 데이터: 묶음 32, 가리는 KG 연결 4) | `--train-config` |
 | 학습 장치 | `cuda` | GPU가 없을 때 | `--device cpu` |
 
 ## 사용법

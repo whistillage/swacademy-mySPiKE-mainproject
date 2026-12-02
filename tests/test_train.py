@@ -39,6 +39,13 @@ def test_repo_notext_config_differs_only_in_the_text_weights():
     assert tr.load_config(ROOT / "configs" / "train" / "spike-notext.json") == {**AUTHOR_BOOK, **NO_TEXT}
 
 
+def test_repo_small_config_differs_only_in_batch_and_mask_size():
+    """Step 7-5 (supply, about 200 train pairs): batches of 32 instead of one batch per epoch, and the KG edges
+    masked per step cut to the share the authors' 256 is of book's sampled edges."""
+    assert tr.load_config(ROOT / "configs" / "train" / "spike-small.json") == {**AUTHOR_BOOK, "batch_size": 32,
+                                                                                 "mae_msize": 4}
+
+
 @pytest.mark.parametrize("data, message", [
     ({**AUTHOR_BOOK, "tune": {}}, "알 수 없는 키"),
     ({"seed": 1}, "빠진 키"),

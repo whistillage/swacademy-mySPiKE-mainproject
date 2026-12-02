@@ -162,7 +162,19 @@ def test_aux_items_word_loaded(tmp_path):
     assert mp.aux_items_word(GOOD_PROMPTS) == "works"
 
 
+def test_input_language_loaded(tmp_path):
+    """Generalization design 7.2: optional, "en" when the domain file has none."""
+    write_config(tmp_path / "toy.json", {**GOOD_PROMPTS, "input_language": "ko"})
+    p = mp.load_prompts("toy", tmp_path)
+    assert p == {**GOOD_PROMPTS, "input_language": "ko"} and mp.input_language(p) == "ko"
+    assert mp.input_language(GOOD_PROMPTS) == "en"
+
+
 @pytest.mark.parametrize("data, message", [
+    ({**GOOD_PROMPTS, "input_language": "kr"}, "input_language는"),
+    ({**GOOD_PROMPTS, "input_language": "KO"}, "input_language는"),
+    ({**GOOD_PROMPTS, "input_language": ""}, "input_language는"),
+    ({**GOOD_PROMPTS, "input_language": ["ko"]}, "input_language는"),
     ({**GOOD_PROMPTS, "entity": "E"}, "알 수 없는 키"),
     ({"item": "I", "aux": "A"}, "빠진 키"),
     ({"item": "I", "aux": "A", "aux_items_word": "products"}, "빠진 키"),

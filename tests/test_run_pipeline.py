@@ -210,6 +210,26 @@ def test_claude_profiles_run_through_in_one_command(shop, capsys, monkeypatch):
     assert len(shop.server.bodies()) == 8 + 3 + 6   # items, aux, users
 
 
+def test_korean_data_runs_with_input_language_ko_and_claude(shop, capsys, monkeypatch):
+    """Generalization design 7.2: Korean reviews pass the check when the domain file says "ko" and the
+    profiles come from Claude; the reviews reach the LLM as they are."""
+    from test_make_profiles_claude import FakeClaude
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.setenv("ANTHROPIC_WORKSPACE_ID", "")
+    write_raw(shop.domain / "raw", {"interactions.jsonl": korean_reviews(1.0)})
+    shop.write_prompts({**SHOP_PROMPTS, "input_language": "ko"})
+    shop.server = FakeClaude()
+    assert shop.cli("--profile-config", str(claude_config(shop))) == 0
+    assert "(6) 요약" in capsys.readouterr().out
+    assert any("머그가 예뻐요" in body["messages"][0]["content"] for body in shop.server.bodies())
+
+
+def test_input_language_ko_with_english_data_is_no_problem(shop, capsys):
+    """The key only lifts the Korean check; English data with it runs as before (here up to the server check)."""
+    shop.write_prompts({**SHOP_PROMPTS, "input_language": "ko"})
+    assert shop.cli() == rp.EXIT_SERVER_ON
+
+
 def test_claude_profiles_need_the_key(shop, capsys, monkeypatch):
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     assert shop.cli("--profile-config", str(claude_config(shop))) == rp.EXIT_CHECK
@@ -243,7 +263,11 @@ def korean_reviews(share: float) -> list:
     (lambda s: s.write_prompts({**SHOP_PROMPTS, "aux_items_word": " products"}), "aux_items_word는"),
     (lambda s: setattr(s, "train_config", s.write_train_config("toy", {**TOY, "lr": 0})), "lr의 값은 0보다"),
     (lambda s: setattr(s, "train_config", s.write_train_config("Toy", TOY)), "설정 파일 이름은"),
-    (lambda s: write_raw(s.domain / "raw", {"interactions.jsonl": korean_reviews(0.1)}), "한국어 데이터는 아직"),
+    (lambda s: write_raw(s.domain / "raw", {"interactions.jsonl": korean_reviews(0.1)}),
+     "한국어 데이터입니다 (한글이 든 리뷰 10%, 아이템 이름 0%). 도메인 파일에 \"input_language\": \"ko\""),
+    (lambda s: (write_raw(s.domain / "raw", {"interactions.jsonl": korean_reviews(0.1)}),
+                s.write_prompts({**SHOP_PROMPTS, "input_language": "ko"})), "한국어 데이터는 Claude 프로필 설정으로만"),
+    (lambda s: s.write_prompts({**SHOP_PROMPTS, "input_language": "kr"}), "input_language는"),
     (lambda s: write_raw(s.domain / "raw", {"items.csv": "item_id,name\n" + "".join(
         f"P{i},머그 {i}\n" for i in range(1, 9))}), "아이템 이름 100%"),
 ])

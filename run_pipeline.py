@@ -53,7 +53,7 @@ PACKAGES = ("openai", "numpy", "torch", "transformers", "torch_geometric", "torc
 # Directory rules chapter 2: lowercase letters, digits and '_'. A leading '_' would pick prompts/_sample.json.
 DOMAIN_NAME = re.compile(r"[a-z0-9][a-z0-9_]*")
 HANGUL = re.compile(r"[ᄀ-ᇿ㄰-㆏가-힣]")
-KOREAN_SHARE = 0.10            # design 7.2: Korean data is not supported yet
+KOREAN_SHARE = 0.10            # design 7.2: from this share on, data counts as Korean (input_language "ko" needed)
 SERVER_CHECK_TIMEOUT = 5.0     # seconds
 
 EXIT_CHECK = 2
@@ -144,7 +144,7 @@ def check(p: Pipeline) -> mp.Settings:
     missing = [name for name in PACKAGES if importlib.util.find_spec(name) is None]
     if missing:
         raise ValueError(f"패키지가 없습니다: {', '.join(missing)} (pip install -r requirements.txt -r requirements-gpu.txt)")
-    mp.load_prompts(p.domain)
+    prompts = mp.load_prompts(p.domain)
     settings = checked_config(p.profile_config, mp.load_settings)
     try:
         mp.require_llm_package(settings)    # the Claude API: anthropic and the key (LLM profile design 6.7)
@@ -159,8 +159,14 @@ def check(p: Pipeline) -> mp.Settings:
             raise ValueError("CUDA를 쓸 수 없습니다 (--device cpu로 실행하거나 GPU를 확인하세요)")
     reviews, names = korean_shares(p.raw_dir)
     if reviews >= KOREAN_SHARE or names >= KOREAN_SHARE:
-        raise ValueError(f"한국어 데이터는 아직 지원하지 않습니다: 한글이 든 리뷰 {reviews:.0%}, 아이템 이름 {names:.0%} "
-                         f"(도메인 일반화 설계서 7.2절)")
+        # Korean data: the domain file must say so, and only Claude reads it (design 7.2)
+        shares = f"한글이 든 리뷰 {reviews:.0%}, 아이템 이름 {names:.0%}"
+        if mp.input_language(prompts) != "ko":
+            raise ValueError(f"한국어 데이터입니다 ({shares}). 도메인 파일에 \"input_language\": \"ko\"를 적고 "
+                             f"Claude 프로필 설정으로 실행하세요 (도메인 일반화 설계서 7.2절)")
+        if not settings.claude:
+            raise ValueError(f"한국어 데이터는 Claude 프로필 설정으로만 돌립니다 ({shares}, {p.profile_config}) "
+                             f"(도메인 일반화 설계서 7.2절)")
     return settings
 
 
