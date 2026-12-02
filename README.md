@@ -275,4 +275,5 @@ python tools/make_noisy_book.py data/book/raw data/book_noisy
 | SPiKE_interior_반복_학습_실험_보고서 | Step 7 첫 실험: interior를 같은 설정으로 반복 학습했을 때 결과의 차이와, 이후 실험의 비교 기준 |
 | SPiKE_interior_텍스트_제거_실험_보고서 | Step 7 두 번째 실험: interior에서 프로필 텍스트를 끄고 학습한 결과 (seed 3개)와, 텍스트가 성능을 올리지 못한 원인 분석 |
 | SPiKE_interior_dining_v3_학습_결과_보고서 | 구축팀 v3 데이터 + Claude API 프로필로 한 전체 실행의 기록 (v3 실험의 기준): v2와 달라진 것, 결과와 판단, 추천 특성, 서비스용 벡터 내보내기 |
+| SPiKE_interior_room_v1_학습_결과_보고서 | 구축팀의 두 번째 interior 데이터셋(방 꾸미기) 첫 전체 실행의 기록 (room 실험의 기준): dining과 다른 점, 결과와 인기순 비교, 추천 특성, 다음 실험 후보 |
 | SPiKE_개선_사항 | 추후 과제, 알려진 한계, 구축팀 데이터 개선 요청 (계속 갱신) |
