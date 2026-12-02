@@ -463,7 +463,9 @@ class Log:
 def train_epoch(model, optimizer, loader, epoch: int, epochs: int, batch_size: int, device: str, log, writer):
     loader.dataset.sample_negs()
     loss_log, ep_loss = {}, 0.0
-    steps = len(loader.dataset) // batch_size
+    # The authors' divisor of the mean loss in tensorboard (pairs // batch), at least 1: with fewer train pairs
+    # than one batch (supply, Step 7-5) it was 0. Nothing else reads it.
+    steps = max(1, len(loader.dataset) // batch_size)
     model.train()
     for tem in loader:
         optimizer.zero_grad()

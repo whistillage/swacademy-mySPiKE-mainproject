@@ -295,6 +295,14 @@ def test_our_run_end_to_end(gpu_packages, ours, tmp_path):
     assert torch.load(out / "best.pth")["all_embed"].shape == (20, 8)   # users + items + aux
 
 
+def test_fewer_train_pairs_than_one_batch(gpu_packages, ours, tmp_path):
+    """18 train pairs, batches of 1024 (supply had 212): one batch per epoch. The authors' divisor of the mean
+    loss in tensorboard, pairs // batch, was 0 here and stopped the run."""
+    assert tr.main(ours.args(write_config(tmp_path / "big.json", {**TOY, "batch_size": 1024}))) == 0
+    [out] = list((ours.domain / "train").iterdir())
+    assert len(loss_lines(out)) == 3 and json.loads((out / "meta.json").read_text(encoding="utf-8"))["status"] == "done"
+
+
 def test_run_record(gpu_packages, ours, tmp_path):
     """meta.json (design 6.2): what the run read, with which settings, on what, and its results."""
     assert tr.main(ours.args(write_config(tmp_path / "toy.json", TOY))) == 0
