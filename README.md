@@ -244,4 +244,5 @@ python tools/make_noisy_book.py data/book/raw data/book_noisy
 | SPiKE_도메인_일반화_설계서 | Step 6 설계와 결과: 도메인마다 달라지는 것, 새 도메인 추가 절차, 도메인 파일, 한 명령 파이프라인, 프롬프트 시험 생성 |
 | SPiKE_interior_학습_결과_보고서 | interior 첫 전체 실행의 기록 (Step 7 interior 실험의 기준): 단계별 시간과 결과, 입력·설정·환경, 결과와 학습 곡선, 인기순 추천·book과의 비교 |
 | SPiKE_interior_반복_학습_실험_보고서 | Step 7 첫 실험: interior를 같은 설정으로 반복 학습했을 때 결과의 차이와, 이후 실험의 비교 기준 |
+| SPiKE_interior_텍스트_제거_실험_보고서 | Step 7 두 번째 실험: interior에서 프로필 텍스트를 끄고 학습한 결과 (seed 3개)와, 텍스트가 성능을 올리지 못한 원인 분석 |
 | SPiKE_개선_사항 | 추후 과제, 알려진 한계, 구축팀 데이터 개선 요청 (계속 갱신) |
