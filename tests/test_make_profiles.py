@@ -170,6 +170,12 @@ def test_input_language_loaded(tmp_path):
     assert mp.input_language(GOOD_PROMPTS) == "en"
 
 
+def test_repo_domain_files_declare_their_language():
+    """supply (company disclosures and news in Korean) is the only Korean domain so far."""
+    assert mp.input_language(mp.load_prompts("supply_v1")) == "ko"
+    assert all(mp.input_language(mp.load_prompts(d)) == "en" for d in ("book", "interior_dining_v3", "interior_room_v1"))
+
+
 @pytest.mark.parametrize("data, message", [
     ({**GOOD_PROMPTS, "input_language": "kr"}, "input_language는"),
     ({**GOOD_PROMPTS, "input_language": "KO"}, "input_language는"),
