@@ -277,4 +277,5 @@ python tools/make_noisy_book.py data/book/raw data/book_noisy
 | SPiKE_interior_dining_v3_학습_결과_보고서 | 구축팀 v3 데이터 + Claude API 프로필로 한 전체 실행의 기록 (v3 실험의 기준): v2와 달라진 것, 결과와 판단, 추천 특성, 서비스용 벡터 내보내기 |
 | SPiKE_interior_room_v1_학습_결과_보고서 | 구축팀의 두 번째 interior 데이터셋(방 꾸미기) 첫 전체 실행의 기록 (room 실험의 기준): dining과 다른 점, 결과와 인기순 비교, 추천 특성, 다음 실험 후보 |
 | SPiKE_supply_v1_학습_결과_보고서 | 첫 한국어 도메인 supply(자동차 공급망 대체 조달) 첫 전체 실행의 기록: 정한 것(한국어 처리, 사용자 기준, 학습 설정 2가지), 전체 순위와 품목 안 순위 평가, 데이터 부족, 구축팀 요청 |
+| SPiKE_supplement_v1_학습_결과_보고서 | 영양제 추천 도메인 supplement 첫 전체 실행의 기록 (supplement 실험의 기준): 정한 것(사용자 10건·상품 5건 기준, 구축팀 도메인 파일), 결과와 인기순 비교, 상담 권유 문장, 추천 특성, 전체 데이터에 필요한 GPU |
 | SPiKE_개선_사항 | 추후 과제, 알려진 한계, 구축팀 데이터 개선 요청 (계속 갱신) |
