@@ -36,7 +36,8 @@ mySPiKE/
         ├── prompt_trial/<YYYYMMDD-HHMMSS>/   prompt trials: trial.md, trial.jsonl, meta.json (Step 6)
         └── train/<YYYYMMDD-HHMMSS>_<config>/   one folder per training run (Step 5)
             ├── meta.json, train.log, best.pth, tensorboard/
-            └── export/     final user / item vectors for a service (tools/export_embeddings.py)
+            ├── export/     final user / item vectors for a service (tools/export_embeddings.py)
+            └── export_text/  projected item text vectors, projection, profile prompt (tools/export_text_vectors.py)
 ```
 
 ## 환경
@@ -49,6 +50,8 @@ Python 3.10 이상. 패키지 파일은 두 개다: `requirements.txt`(가벼운
 | `make_profiles.py`의 LLM 단계(`item_llm`, `aux_llm`, `user_llm`) | `openai` (`requirements.txt`) + llama.cpp 서버 (아래 「LLM 서버」), 또는 Claude 설정이면 `anthropic` + API 키 (아래 「Claude API」) |
 | `make_embeddings.py`, `tools/check_author_embeddings.py` | `torch`, `transformers`, `numpy` (`requirements-gpu.txt`) |
 | `train.py`, `tools/export_embeddings.py` | `torch`, `torch_geometric`, `torch_scatter`, `scipy`, `numpy`, `tensorboard` (`requirements-gpu.txt`) |
+| `tools/export_text_vectors.py` | 위 줄 + `transformers` (`requirements-gpu.txt`) |
+| `tools/project_text.py` (저장소 없이 혼자 돈다) | `torch`, `transformers`, `numpy` |
 | `run_pipeline.py` | 위 모두 (`requirements.txt` + `requirements-gpu.txt`). 시작 전에 8개 패키지를 한 번에 확인한다 |
 | `try_prompts.py` | `openai` + llama.cpp 서버, 또는 `anthropic` + API 키 |
 | 테스트 (`pytest`) | `pytest`, `numpy` (`requirements.txt`). torch가 없으면 인코더·학습 테스트는 건너뛴다 |
@@ -249,6 +252,23 @@ python tools/export_embeddings.py data/<domain>/train/<YYYYMMDD-HHMMSS>_spike
 #     manifest.json: 형식, 학습 출처, 확인 결과, 파일 해시
 #   내보낸 파일로 test 점수를 다시 계산해 meta.json과 맞을 때만 export/가 생긴다
 #   종료 코드: 0 성공 / 2 사용 오류 (끝나지 않은 학습, export/가 이미 있음) / 3 추적 오류 (학습 후 입력이 바뀜, 점수 불일치)
+
+# 서비스용 투영 텍스트 벡터, 투영 코드, 상품 프로필 프롬프트 내보내기 (텍스트를 쓴 학습 하나에서)
+python tools/export_text_vectors.py data/<domain>/train/<YYYYMMDD-HHMMSS>_spike --examples <item_id>,<item_id>,...
+#   상품 프로필 글 벡터를 학습된 상품 텍스트 투영망(1024 -> 1024, ReLU, -> 64)에 넣은 마지막 층 출력, L2 정규화 (점수 = 코사인)
+#   출력: <학습 폴더>/export_text/
+#     item_text_emb.f32: float32 little-endian, 행 우선 [상품 수, 64], 머리글 없음. item_ids.txt: export/와 같은 순서
+#     text_proj_item.npz: 투영망 가중치 w1, b1, w2, b2 + 인코더 설정. project_text.py: tools/project_text.py 사본
+#     profile_prompt.md: 상품 프로필 프롬프트, 요청 설정, 원재료 글 규칙, --examples 상품의 입력과 결과
+#     manifest.json: 형식, 계산 방법 한 줄, 학습 출처, 확인 결과, 파일 해시
+#   가중치 파일로, 그리고 프로필 글부터 인코더까지 다시 계산해 벡터가 맞을 때만 export_text/가 생긴다
+#   투영 벡터는 투영 벡터끼리만 비교한다 (export/의 user_emb, item_emb와 섞어 내적하지 않는다)
+#   종료 코드: 0 성공 / 2 사용 오류 (끝나지 않은 학습, 텍스트를 쓰지 않은 학습, export_text/가 이미 있음, 인코더 없음) / 3 추적 오류
+
+# 새 프로필 글 -> 64차원 투영 텍스트 벡터 (export_text/ 안의 두 파일만 있으면 된다)
+python tools/project_text.py <export_text>/text_proj_item.npz profiles.jsonl out
+#   profiles.jsonl: 한 줄에 {"id": ..., "text": ...} 하나. 출력: out.f32 (float32 [개수, 64]), out_ids.txt
+#   인코더는 가중치 파일에 적힌 Hugging Face 모델·revision을 받아 sha256을 확인한 뒤 쓴다
 
 # 저자 book 데이터 -> 명세 형식 5개 파일 (data/book/raw/)
 python tools/convert_book.py ../SPiKE/spike/datasets/kg/amazon-book_kg data/book/raw
