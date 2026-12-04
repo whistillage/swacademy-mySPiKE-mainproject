@@ -76,11 +76,11 @@ def keys(monkeypatch):
     monkeypatch.setenv("ANTHROPIC_WORKSPACE_ID", "wrkspc_test")
 
 
-def generate(fake: FakeClaude, settings=CLAUDE, prompt="Be brief.", raw="'Book A' lists 'X' as its author."):
+def generate(fake: FakeClaude, settings=CLAUDE, prompt="Be brief.", raw="'Book A' lists 'X' as its author.", spans=None):
     async def go():
         client = fake.client(settings)
         try:
-            return await mp.generate(client, settings, prompt, raw, None, sleep=lambda s: asyncio.sleep(0))
+            return await mp.generate(client, settings, prompt, raw, spans, sleep=lambda s: asyncio.sleep(0))
         finally:
             await client.close()
     return asyncio.run(go())
@@ -159,7 +159,8 @@ def test_ok_outcome_takes_the_usage_counts():
     out = generate(FakeClaude(messages=[reply(text="  A short novel.\n", input_tokens=77, output_tokens=5)]))
     assert out.as_dict() == {"status": "ok", "attempt": 1, "temperature": None, "top_p": None, "seed": None,
                              "finish_reason": "end_turn", "prompt_tokens": 77, "completion_tokens": 5,
-                             "transient_retries": 0, "trimmed": False, "text": "A short novel.", "error": None}
+                             "transient_retries": 0, "trimmed": False, "reviews_dropped": False, "text": "A short novel.",
+                             "error": None}
 
 
 @pytest.mark.parametrize("first", [reply(stop="max_tokens"), reply(text="  "), reply(text=None),
@@ -176,6 +177,36 @@ def test_content_failed_after_the_retries():
     out = generate(fake)
     assert (out.status, out.attempt, out.finish_reason) == ("content_failed", 3, "max_tokens")
     assert "stop_reason=max_tokens" in out.error and len(fake.bodies()) == 3
+
+
+SENTENCES = "'Book A' lists 'X' as its author."
+WITH_REVIEWS, SPANS = mp.assemble([SENTENCES], ["a', 'b", "c"])
+
+
+def test_refused_to_the_end_goes_once_more_without_reviews():
+    fake = FakeClaude(messages=[reply(stop="refusal")] * 3)
+    out = generate(fake, raw=WITH_REVIEWS, spans=SPANS)
+    assert (out.status, out.attempt, out.reviews_dropped, out.finish_reason) == ("ok", 4, True, "end_turn")
+    assert [body["messages"][0]["content"] for body in fake.bodies()] == [WITH_REVIEWS] * 3 + [SENTENCES]
+
+
+@pytest.mark.parametrize("answers, raw, spans", [
+    ([reply(stop="refusal")] * 3, WITH_REVIEWS, None),                                   # no review_spans
+    ([reply(stop="refusal")] * 3, SENTENCES, []),                                        # no reviews
+    ([reply(stop="refusal")] * 3, *mp.assemble([], ["only a review"])),                  # nothing left without them
+    ([reply(stop="refusal")] * 2 + [reply(stop="max_tokens")], WITH_REVIEWS, SPANS),     # the last is no refusal
+])
+def test_no_attempt_without_reviews(answers, raw, spans):
+    fake = FakeClaude(messages=answers)
+    out = generate(fake, raw=raw, spans=spans)
+    assert (out.status, out.attempt, out.reviews_dropped) == ("content_failed", 3, False)
+    assert len(fake.bodies()) == 3 and out.error.startswith("재시도 2번 후에도 내용 실패")
+
+
+def test_refused_also_without_reviews():
+    out = generate(FakeClaude(messages=[reply(stop="refusal")] * 4), raw=WITH_REVIEWS, spans=SPANS)
+    assert (out.status, out.attempt, out.reviews_dropped) == ("content_failed", 4, True)
+    assert out.error == "재시도 2번, 리뷰를 뺀 시도 후에도 내용 실패: stop_reason=refusal"
 
 
 @pytest.mark.parametrize("fail", [status(429), status(529), status(500), raise_(httpx2.ConnectError("refused"))])
@@ -311,6 +342,27 @@ def test_failures_leave_the_stage_incomplete_and_a_rerun_retries_them(stage, cap
     assert "transient_failed 1" in out and "content_failed 1" in out
     stage.api = FakeClaude()
     assert stage.cli() == 0 and len(stage.api.bodies()) == 2
+
+
+def test_refused_reviews_are_dropped_in_the_item_and_user_stages(stage, capsys):
+    """Every request that still carries reviews is refused: items and users with reviews succeed without them,
+    and the log lines, the stats and profile.log say so. Aux raw profiles have no reviews."""
+    def answer(body):
+        content = body["messages"][0]["content"]
+        refused = mp.REVIEW_HEAD in content or mp.USER_COMMENTS in content
+        return reply(stop="refusal" if refused else "end_turn")(body)
+    stage.api = FakeClaude(**{"/v1/messages": answer})
+    assert stage.cli("all") == 0
+
+    stages = stage.meta()["stages"]
+    for kind, n in (("item", 4), ("aux", 2), ("user", 3)):
+        raw = stage.jsonl(f"raw/{kind}_raw_profiles.jsonl")
+        with_reviews = {row[f"{kind}_idx"] for row in raw if row.get("review_spans")}
+        lines = stage.jsonl(f"llm/{kind}_llm_log.jsonl")
+        assert len(lines) == n and stages[f"{kind}_llm"]["stats"]["reviews_dropped"] == len(with_reviews)
+        assert {line[f"{kind}_idx"] for line in lines if line["reviews_dropped"]} == with_reviews
+        assert all(line["attempt"] == (4 if line["reviews_dropped"] else 1) for line in lines)
+    assert "리뷰를 뺀 것 3" in (stage.out / "profile.log").read_text(encoding="utf-8")   # the three users
 
 
 def test_missing_key_is_a_config_error(stage, capsys, monkeypatch):

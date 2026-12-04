@@ -821,6 +821,29 @@ def test_user_reviews_modes():
         mp.user_reviews(["a"], "latest")
 
 
+def test_drop_reviews_of_an_item():
+    """LLM profile design 6.7: the reviews go with their quotes and the head; a quote-comma-quote inside a
+    review is no separator, because the cut follows the spans."""
+    text, spans = mp.assemble(["'A' is about 'X'.", "'A' lists 'Y' as its author."], ["Loved it, 'truly'.", "a', 'b"])
+    assert mp.drop_reviews(text, spans) == "'A' is about 'X'. 'A' lists 'Y' as its author."
+    assert mp.drop_reviews(*mp.assemble([], ["Only a review"])) == ""
+    assert mp.drop_reviews("'A' is about 'X'.", []) == "'A' is about 'X'."
+
+
+def test_drop_reviews_of_a_user():
+    p = small_prep([REL_AUTHOR], ["W", "X", "Y"])
+    p.user_ids = ["U1"]
+    text, spans = mp.user_raw_profile(p, 0, {0: ["r0", "it's 'great', really"], 1: [], 2: ["r2"]},
+                                      ["P0.\n*Theme*: x", "P1", "P2"], 2020, 5, "all")
+    assert mp.drop_reviews(text, spans) == "User's interacted items are:\n- P0.\n*Theme*: x\n- P1\n- P2"
+
+
+def test_drop_reviews_needs_spans_at_the_reviews():
+    text, spans = mp.assemble(["'A' is about 'X'."], ["Meh"])
+    with pytest.raises(ValueError, match="review_spans"):
+        mp.drop_reviews(text, [[s - 2, e] for s, e in spans])
+
+
 # ---------------------------------------------------------------- output and tracking
 
 def run_cli(domain: Path, config: Path, stage="item_raw") -> int:

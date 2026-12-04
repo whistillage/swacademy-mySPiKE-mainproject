@@ -332,7 +332,9 @@ def test_generate_answer_without_usage_stops_everything():
 def test_outcome_as_dict_keys():
     out, _ = gen(FakeServer())
     assert list(out.as_dict()) == ["status", "attempt", "temperature", "top_p", "seed", "finish_reason",
-                                   "prompt_tokens", "completion_tokens", "transient_retries", "trimmed", "text", "error"]
+                                   "prompt_tokens", "completion_tokens", "transient_retries", "trimmed", "reviews_dropped",
+                                   "text", "error"]
+    assert out.reviews_dropped is False                          # Claude only (design 6.7)
 
 
 # ---------------------------------------------------------------- trimming reviews (design 6.4 rule 3)
@@ -477,6 +479,8 @@ def test_llm_stats():
     assert stats["trimmed"] == 1
     old_line = {k: v for k, v in ok.items() if k != "trimmed"}                    # log lines from before trimming
     assert mp.llm_stats({0: old_line}, 1, "item")["trimmed"] == 0
+    assert stats["reviews_dropped"] == 0                                          # lines from before reviews_dropped
+    assert mp.llm_stats({0: {**ok, "reviews_dropped": True}}, 1, "item")["reviews_dropped"] == 1
     assert stats["prompt_tokens"]["max"] == 9000 and stats["words"]["median"] == 151
 
 
@@ -551,7 +555,7 @@ def test_item_llm_writes_log_final_profiles_and_meta(stage):
                for line in lines)
     assert list(lines[0]) == ["item_idx", "raw_sha256", "status", "attempt", "temperature", "top_p", "seed",
                               "finish_reason", "prompt_tokens", "completion_tokens", "transient_retries", "trimmed",
-                              "text", "error", "time"]
+                              "reviews_dropped", "text", "error", "time"]
     bodies = stage.server.chat_bodies()                          # one request per item: item prompt + raw profile
     assert sorted(b["messages"][1]["content"] for b in bodies) == sorted(r["text"] for r in raw)
     assert all(b["messages"] == mp.chat_messages("Summarize the item.", b["messages"][1]["content"]) for b in bodies)

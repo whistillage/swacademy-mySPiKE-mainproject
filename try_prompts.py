@@ -117,6 +117,7 @@ def kind_stats(entities: list, kind: str) -> dict:
         "picked": len(picked), "ok": len(ok),
         "failed": {s: sum(e.outcome["status"] == s for e in picked) for s in (*mp.FAILED_STATUSES, "skipped")},
         "trimmed": sum(bool(e.outcome.get("trimmed")) for e in ok),
+        "reviews_dropped": sum(bool(e.outcome.get("reviews_dropped")) for e in ok),
         "over_word_limit": sum(w > mp.WORD_LIMITS[kind] for w in words),
         "words": mp.percentiles(words) if words else None,
     }
@@ -145,7 +146,8 @@ def trial_md(trial: Trial, prep: mp.Prep, prompts: dict, word: str, by_kind: dic
             lines += ["", f"### {k}. {entity_id(prep, kind, e.idx)}" + (f" · {name}" if name else ""), ""]
             lines += ["입력:", "", FENCE, e.text if e.text is not None else "(만들지 못함)", FENCE, ""]
             if o["status"] == "ok":
-                lines += [f"출력 ({len(o['text'].split())}단어" + (", 리뷰를 줄여 보냄" if o.get("trimmed") else "") + "):",
+                lines += [f"출력 ({len(o['text'].split())}단어" + (", 리뷰를 줄여 보냄" if o.get("trimmed") else "")
+                          + (", 거절되어 리뷰를 빼고 보냄" if o.get("reviews_dropped") else "") + "):",
                           "", FENCE, o["text"], FENCE]
             else:
                 lines += [f"실패: {o['status']} - {o['error']}"]

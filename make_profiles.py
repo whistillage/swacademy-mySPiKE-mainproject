@@ -867,6 +867,27 @@ async def trim_reviews(client, settings: Settings, prompt: str, raw_profile: str
     return None
 
 
+REVIEW_HEADS = (" " + REVIEW_HEAD, REVIEW_HEAD, USER_COMMENTS)   # what append_reviews follows, longest first
+
+
+def drop_reviews(text: str, spans: list) -> str:
+    """Design 6.7: the raw profile without its reviews, sent once more when Claude refused it. Each run of
+    reviews written by append_reviews (`'<r1>', '<r2>'`) goes together with the head before it: an item's
+    " Some users say: " or a user line's " User comments ". The rest reads as if the entity had no reviews."""
+    cuts = []
+    for start, end in spans:
+        start, end = start - 1, end + 1                       # with the quotes
+        if cuts and text[cuts[-1][1]:start] == ", ":
+            cuts[-1][1] = end                                 # the next review of the same run
+            continue
+        head = next((h for h in REVIEW_HEADS if text[:start].endswith(h)), None)
+        if head is None:
+            raise ValueError("review_spans가 원시 프로필의 리뷰 위치와 맞지 않습니다: "
+                             f"{text[max(start - 30, 0):start + 1]!r}")
+        cuts.append([start - len(head), end])
+    return replace_spans(text, cuts, [""] * len(cuts))
+
+
 # ---------------------------------------------------------------- LLM: one entity (design 6.3, 6.5)
 
 THINK_BLOCK = re.compile(r"<think>.*?</think>", re.S)
@@ -896,6 +917,7 @@ class Outcome:
     completion_tokens: int | None
     transient_retries: int      # retries after connection errors / timeouts / 5xx, over the whole entity
     trimmed: bool               # reviews were cut to fit the context (design 6.4 rule 3)
+    reviews_dropped: bool       # the last attempt went without reviews, after Claude refused (design 6.7)
     text: str | None            # the cleaned answer (also kept for content failures, to see what went wrong)
     error: str | None
 
@@ -918,7 +940,7 @@ async def generate(client, settings: Settings, prompt: str, raw_profile: str, re
     A Claude API config goes to generate_claude (design 6.7).
     """
     if settings.claude:
-        return await generate_claude(client, settings, prompt, raw_profile, sleep)
+        return await generate_claude(client, settings, prompt, raw_profile, review_spans, sleep)
     messages = chat_messages(prompt, raw_profile)
     retries = 0
 
@@ -935,7 +957,7 @@ async def generate(client, settings: Settings, prompt: str, raw_profile: str, re
 
     def outcome(status, **fields) -> Outcome:
         empty = dict(attempt=0, temperature=None, top_p=None, seed=None, finish_reason=None, prompt_tokens=None,
-                     completion_tokens=None, trimmed=False, text=None, error=None)
+                     completion_tokens=None, trimmed=False, reviews_dropped=False, text=None, error=None)
         return Outcome(status=status, transient_retries=retries, **{**empty, **fields})
 
     trimmed = False
@@ -992,11 +1014,14 @@ def claude_request(settings: Settings, prompt: str, raw_profile: str) -> dict:
                 thinking={"type": settings.thinking}, output_config={"effort": settings.effort})
 
 
-async def generate_claude(client, settings: Settings, prompt: str, raw_profile: str, sleep=asyncio.sleep) -> Outcome:
+async def generate_claude(client, settings: Settings, prompt: str, raw_profile: str, review_spans=None,
+                          sleep=asyncio.sleep) -> Outcome:
     """Design 6.7 for one entity, as generate but without the token pre-check (a Claude context holds any raw
     profile many times over, so nothing is trimmed) and without sampling settings (a content retry sends the
     same request again). stop_reason end_turn with text is a success; max_tokens, refusal or an empty answer
-    is a content failure. prompt_tokens and completion_tokens are the API's usage counts."""
+    is a content failure. prompt_tokens and completion_tokens are the API's usage counts.
+    When the last of those attempts is a refusal and the raw profile has reviews (review_spans), one more
+    attempt goes without the reviews (drop_reviews), and the outcome says reviews_dropped."""
     retries = 0
 
     async def with_retries(make_request):
@@ -1012,22 +1037,29 @@ async def generate_claude(client, settings: Settings, prompt: str, raw_profile: 
 
     def outcome(status, **fields) -> Outcome:
         empty = dict(attempt=0, temperature=None, top_p=None, seed=None, finish_reason=None, prompt_tokens=None,
-                     completion_tokens=None, trimmed=False, text=None, error=None)
+                     completion_tokens=None, trimmed=False, reviews_dropped=False, text=None, error=None)
         return Outcome(status=status, transient_retries=retries, **{**empty, **fields})
 
-    request = claude_request(settings, prompt, raw_profile)
-    for attempt in range(1, settings.content_retries + 2):
+    request, dropped = claude_request(settings, prompt, raw_profile), False
+    for attempt in range(1, settings.content_retries + 3):
+        if attempt == settings.content_retries + 2:   # one more without the reviews, only after a refusal
+            refused = answer["finish_reason"] == "refusal" and review_spans
+            rest = drop_reviews(raw_profile, review_spans) if refused else ""
+            if not rest:
+                break
+            request, dropped = claude_request(settings, prompt, rest), True
         try:
             response = await with_retries(lambda: guarded_claude(client.messages.create(**request), "/v1/messages"))
         except TransientError as e:
-            return outcome("transient_failed", attempt=attempt, error=str(e))
+            return outcome("transient_failed", attempt=attempt, reviews_dropped=dropped, error=str(e))
         text = "".join(block.text for block in response.content if block.type == "text").strip()
         answer = dict(attempt=attempt, finish_reason=response.stop_reason, prompt_tokens=response.usage.input_tokens,
-                      completion_tokens=response.usage.output_tokens, text=text)
+                      completion_tokens=response.usage.output_tokens, reviews_dropped=dropped, text=text)
         if response.stop_reason == "end_turn" and text:
             return outcome("ok", **answer)
-    reason = "빈 응답" if not text else f"stop_reason={response.stop_reason}"
-    return outcome("content_failed", error=f"재시도 {settings.content_retries}번 후에도 내용 실패: {reason}", **answer)
+    reason = "빈 응답" if not answer["text"] else f"stop_reason={answer['finish_reason']}"
+    after = f"재시도 {settings.content_retries}번" + (", 리뷰를 뺀 시도" if dropped else "")
+    return outcome("content_failed", error=f"{after} 후에도 내용 실패: {reason}", **answer)
 
 
 # ---------------------------------------------------------------- output and tracking
@@ -1442,6 +1474,7 @@ def llm_stats(latest: dict, n: int, kind: str) -> dict:
         "failed": {s: sum(line["status"] == s for line in lines) for s in FAILED_STATUSES},
         "not_run": n - len(lines),
         "trimmed": sum(bool(line.get("trimmed")) for line in ok),
+        "reviews_dropped": sum(bool(line.get("reviews_dropped")) for line in ok),
         "transient_retries": sum(line["transient_retries"] for line in lines),
         "content_retries": sum(max(line["attempt"] - 1, 0) for line in lines),
         "over_word_limit": sum(w > WORD_LIMITS[kind] for w in words),
@@ -1609,7 +1642,7 @@ async def run_llm_stage(run: "Run", stage: str, http_client=None, sleep=asyncio.
         for i in range(len(rows))))
     record.update(status="done", finished=now(), count=len(rows), output=file_hash(output))
     save_meta(run, meta)
-    log(f"완료: {len(rows):,}개, 리뷰를 줄인 것 {stats['trimmed']:,}, "
+    log(f"완료: {len(rows):,}개, 리뷰를 줄인 것 {stats['trimmed']:,}, 리뷰를 뺀 것 {stats['reviews_dropped']:,}, "
         f"재시도 일시적 {stats['transient_retries']:,} / 내용 {stats['content_retries']:,}, "
         f"단어 제한({WORD_LIMITS[kind]}) 초과 {stats['over_word_limit']:,}")
 
