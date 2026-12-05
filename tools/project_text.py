@@ -1,6 +1,7 @@
-"""Profile text -> SPiKE projected text vector: the 64-d vector a trained model's item text projection gives a
-profile, L2-normalized (length 1, so a dot product of two vectors is their cosine). Runs alone: it needs only
-this file and the weights file, not the mySPiKE repository.
+"""Profile text -> SPiKE projected text vector: the 64-d vector a trained model's item (or user) text projection
+gives a profile, L2-normalized (length 1, so a dot product of two vectors is their cosine). Runs alone: it needs only
+this file and the weights file, not the mySPiKE repository. text_proj_item.npz turns item profiles into vectors,
+text_proj_user.npz user profiles; vectors of the same training run can be compared, also an item with a user.
 
     python project_text.py text_proj_item.npz profiles.jsonl out [--device cpu] [--batch-size 64]
 
@@ -174,7 +175,7 @@ def read_profiles(path: Path) -> tuple:
 
 def parse_args(argv=None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="profile texts -> SPiKE projected text vectors")
-    p.add_argument("weights", type=Path, help="text_proj_item.npz")
+    p.add_argument("weights", type=Path, help="text_proj_item.npz or text_proj_user.npz")
     p.add_argument("profiles", type=Path, help='JSONL, one {"id": ..., "text": ...} per line')
     p.add_argument("out", type=Path, help="writes <out>.f32 and <out>_ids.txt")
     p.add_argument("--device", default=None, help="cuda or cpu (default: cuda if there is one)")

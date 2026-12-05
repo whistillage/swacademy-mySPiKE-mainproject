@@ -38,7 +38,8 @@ mySPiKE/
         └── train/<YYYYMMDD-HHMMSS>_<config>/   one folder per training run (Step 5)
             ├── meta.json, train.log, best.pth, tensorboard/
             ├── export/     final user / item vectors for a service (tools/export_embeddings.py)
-            └── export_text/  projected item text vectors, projection, profile prompt (tools/export_text_vectors.py)
+            ├── export_text/  projected item text vectors, projection, profile prompt (tools/export_text_vectors.py)
+            └── export_text_user/  the same for users (tools/export_text_vectors.py --entity user)
 ```
 
 ## 환경
@@ -254,20 +255,22 @@ python tools/export_embeddings.py data/<domain>/train/<YYYYMMDD-HHMMSS>_spike
 #   내보낸 파일로 test 점수를 다시 계산해 meta.json과 맞을 때만 export/가 생긴다
 #   종료 코드: 0 성공 / 2 사용 오류 (끝나지 않은 학습, export/가 이미 있음) / 3 추적 오류 (학습 후 입력이 바뀜, 점수 불일치)
 
-# 서비스용 투영 텍스트 벡터, 투영 코드, 상품 프로필 프롬프트 내보내기 (텍스트를 쓴 학습 하나에서)
+# 서비스용 투영 텍스트 벡터, 투영 코드, 프로필 프롬프트 내보내기 (텍스트를 쓴 학습 하나에서)
 python tools/export_text_vectors.py data/<domain>/train/<YYYYMMDD-HHMMSS>_spike --examples <item_id>,<item_id>,...
-#   상품 프로필 글 벡터를 학습된 상품 텍스트 투영망(1024 -> 1024, ReLU, -> 64)에 넣은 마지막 층 출력, L2 정규화 (점수 = 코사인)
-#   출력: <학습 폴더>/export_text/
+python tools/export_text_vectors.py data/<domain>/train/<YYYYMMDD-HHMMSS>_spike --entity user --examples <user_id>,...
+#   상품(사용자) 프로필 글 벡터를 학습된 상품(사용자) 텍스트 투영망(1024 -> 1024, ReLU, -> 64)에 넣은 마지막 층 출력, L2 정규화 (점수 = 코사인)
+#   출력: <학습 폴더>/export_text/ (상품, 기본) 또는 <학습 폴더>/export_text_user/ (--entity user). 아래 item은 user로 바뀐다
 #     item_text_emb.f32: float32 little-endian, 행 우선 [상품 수, 64], 머리글 없음. item_ids.txt: export/와 같은 순서
 #     text_proj_item.npz: 투영망 가중치 w1, b1, w2, b2 + 인코더 설정. project_text.py: tools/project_text.py 사본
-#     profile_prompt.md: 상품 프로필 프롬프트, 요청 설정, 원재료 글 규칙, --examples 상품의 입력과 결과
+#     profile_prompt.md: 프로필 프롬프트, 요청 설정, 원재료 글 규칙, --examples의 입력과 결과
 #     manifest.json: 형식, 계산 방법 한 줄, 학습 출처, 확인 결과, 파일 해시
-#   가중치 파일로, 그리고 프로필 글부터 인코더까지 다시 계산해 벡터가 맞을 때만 export_text/가 생긴다
-#   투영 벡터는 투영 벡터끼리만 비교한다 (export/의 user_emb, item_emb와 섞어 내적하지 않는다)
-#   종료 코드: 0 성공 / 2 사용 오류 (끝나지 않은 학습, 텍스트를 쓰지 않은 학습, export_text/가 이미 있음, 인코더 없음) / 3 추적 오류
+#   가중치 파일로, 그리고 프로필 글부터 인코더까지 다시 계산해 벡터가 맞을 때만 폴더가 생긴다
+#   투영 벡터는 같은 학습의 투영 벡터끼리 비교한다: 상품끼리, 또는 사용자 투영과 상품 투영 (정렬 학습이 둘을 섞어 맞춤)
+#   다른 학습의 투영, export/의 user_emb, item_emb와는 섞어 내적하지 않는다
+#   종료 코드: 0 성공 / 2 사용 오류 (끝나지 않은 학습, 텍스트를 쓰지 않은 학습, 내보낼 폴더가 이미 있음, 인코더 없음) / 3 추적 오류
 
-# 새 프로필 글 -> 64차원 투영 텍스트 벡터 (export_text/ 안의 두 파일만 있으면 된다)
-python tools/project_text.py <export_text>/text_proj_item.npz profiles.jsonl out
+# 새 프로필 글 -> 64차원 투영 텍스트 벡터 (export_text/ 또는 export_text_user/ 안의 두 파일만 있으면 된다)
+python tools/project_text.py <export_text>/text_proj_item.npz profiles.jsonl out     # 사용자 글은 text_proj_user.npz
 #   profiles.jsonl: 한 줄에 {"id": ..., "text": ...} 하나. 출력: out.f32 (float32 [개수, 64]), out_ids.txt
 #   인코더는 가중치 파일에 적힌 Hugging Face 모델·revision을 받아 sha256을 확인한 뒤 쓴다
 

@@ -26,9 +26,11 @@ import export_text_vectors as et  # noqa: E402
 import project_text as pt  # noqa: E402
 
 ITEM_IDS = [f"0{i}9" for i in range(N_ITEMS)]
+USER_IDS = [f"U{u}" for u in range(N_USERS)]
 ENCODER = {"model": "toy/encoder", "revision": "r0", "weights_file": "pytorch_model.bin", "weights_sha256": "0" * 64,
            "pooling": "cls", "normalize": False, "max_length": 16, "dtype": "float32"}
 PROMPT = "Describe the product in one paragraph."
+USER_PROMPT = "Describe the shopper's taste in one paragraph."
 
 
 def jsonl(path: Path, rows: list):
@@ -37,22 +39,30 @@ def jsonl(path: Path, rows: list):
 
 
 def trained(tmp_path: Path, config: dict = TOY):
-    """A toy domain whose profile has item texts ("profile <idx>") and item stage records, and one finished run.
-    The toy text vector of item i is [i, i, ...] (test_train.Ours)."""
+    """A toy domain whose profile has item and user texts ("profile <idx>", raw: "raw <idx>" / "user raw <idx>") and
+    their stage records, and one finished run. The toy text vector of item i (user u) is [i, i, ...] (test_train.Ours)."""
     ours = Ours(tmp_path)
-    (ours.prep / "user_list.csv").write_text("user_id,user_idx\n" + "".join(f"U{u},{u}\n" for u in range(N_USERS)))
+    (ours.prep / "user_list.csv").write_text(
+        "user_id,user_idx\n" + "".join(f"{USER_IDS[u]},{u}\n" for u in reversed(range(N_USERS))))
     (ours.prep / "item_list.csv").write_text(
         "item_id,item_idx,node_idx,name\n" + "".join(f"{ITEM_IDS[i]},{i},{i},Item {i}\n" for i in reversed(range(N_ITEMS))))
     for folder, word in (("raw", "raw"), ("llm", "profile")):
         jsonl(ours.profile / folder / f"item_{folder}_profiles.jsonl",
               [{"item_idx": i, "item_id": ITEM_IDS[i], "text": f"{word} {i}"} for i in range(N_ITEMS)])
+        jsonl(ours.profile / folder / f"user_{folder}_profiles.jsonl",
+              [{"user_idx": u, "user_id": USER_IDS[u], "text": f"{'user raw' if folder == 'raw' else word} {u}"}
+               for u in range(N_USERS)])
     stages = {"item_raw": {"config": {"seed": 2020, "item_review_cap": 5}, "stats": {"items_without_reviews": 1}},
-              "item_llm": {"config": {"model": "toy-llm", "max_tokens": 9}, "prompt": PROMPT}}
+              "item_llm": {"config": {"model": "toy-llm", "max_tokens": 9}, "prompt": PROMPT},
+              "user_raw": {"config": {"seed": 2020, "user_item_cap": 5, "user_review_mode": "all"},
+                           "stats": {"users_sampled": 2}},
+              "user_llm": {"config": {"model": "toy-llm", "max_tokens": 7}, "prompt": USER_PROMPT}}
     (ours.profile / "meta.json").write_text(json.dumps(
         {"domain": "toy", "prep_version": "v1", "prep_meta_sha256": mp.file_hash(ours.prep / "meta.json"), "stages": stages}))
     ours.write_emb_meta(config={**ENCODER, "batch_size": 64, "source": "llm"},
                         inputs={"meta.json": mp.file_hash(ours.profile / "meta.json"),
-                                "llm/item_llm_profiles.jsonl": mp.file_hash(ours.profile / "llm" / "item_llm_profiles.jsonl")})
+                                **{f"llm/{s}_llm_profiles.jsonl": mp.file_hash(ours.profile / "llm" / f"{s}_llm_profiles.jsonl")
+                                   for s in ("item", "user")}})
     assert tr.main(ours.args(write_config(tmp_path / "toy.json", config))) == 0
     [run] = list((ours.domain / "train").iterdir())
     return ours, run
@@ -60,14 +70,14 @@ def trained(tmp_path: Path, config: dict = TOY):
 
 @pytest.fixture
 def fake_encoder(monkeypatch):
-    """TextProjector.encode without an encoder: "profile <i>" -> item i's toy text vector."""
+    """TextProjector.encode without an encoder: "profile <i>" -> item (user) i's toy text vector."""
     monkeypatch.setattr(pt.TextProjector, "encode",
                         lambda self, texts: np.array([[float(t.split()[1])] * DIM for t in texts], dtype=np.float32))
 
 
-def by_hand(state: dict, x) -> np.ndarray:
+def by_hand(state: dict, x, proj: str = "text_entity_proj") -> np.ndarray:
     """relu(x W1' + b1) W2' + b2, length 1, in float64 numpy."""
-    w = {k: state[f"gcn.text_entity_proj.{k}"].double().numpy() for k in ("0.weight", "0.bias", "3.weight", "3.bias")}
+    w = {k: state[f"gcn.{proj}.{k}"].double().numpy() for k in ("0.weight", "0.bias", "3.weight", "3.bias")}
     v = np.maximum(x @ w["0.weight"].T + w["0.bias"], 0) @ w["3.weight"].T + w["3.bias"]
     return v / np.linalg.norm(v, axis=1, keepdims=True)
 
@@ -112,17 +122,65 @@ def test_export(tmp_path, fake_encoder):
     assert et.main([str(run), "--examples", ITEM_IDS[0], "--device", "cpu"]) == 2          # only once
 
 
+def test_export_user(tmp_path, fake_encoder):
+    """--entity user: the user text projection, beside the item export; the manifest points to the item side."""
+    ours, run = trained(tmp_path)
+    assert ee.main([str(run), "--device", "cpu"]) == 0                  # export/user_ids.txt is compared too
+    assert et.main([str(run), "--examples", ITEM_IDS[0], "--device", "cpu"]) == 0
+    assert et.main([str(run), "--entity", "user", "--examples", f"{USER_IDS[3]},{USER_IDS[0]}", "--device", "cpu"]) == 0
+    out = run / "export_text_user"
+    assert sorted(p.name for p in out.iterdir()) == sorted([*et.USER.files, "manifest.json"])
+    assert et.USER.files == ("user_text_emb.f32", "user_ids.txt", "text_proj_user.npz", "project_text.py",
+                             "profile_prompt.md")
+
+    vectors = np.fromfile(out / "user_text_emb.f32", dtype="<f4").reshape(N_USERS, -1)
+    state = torch.load(run / "best.pth", map_location="cpu")
+    text = np.array([[float(u)] * DIM for u in range(N_USERS)])
+    assert np.allclose(vectors, by_hand(state, text, "text_user_proj"), atol=1e-6)
+    assert not np.allclose(vectors, by_hand(state, text), atol=1e-3)                     # not the item projection
+    assert (out / "user_ids.txt").read_bytes() == (run / "export" / "user_ids.txt").read_bytes()
+    assert (out / "user_ids.txt").read_text(encoding="utf-8").splitlines() == USER_IDS     # user_idx order
+    weights, settings = pt.read_weights(out / "text_proj_user.npz")
+    assert settings == ENCODER
+    for key, name in (("w1", "0.weight"), ("b1", "0.bias"), ("w2", "3.weight"), ("b2", "3.bias")):
+        assert np.array_equal(weights[key], state[f"gcn.text_user_proj.{name}"].numpy())
+    projector = pt.TextProjector(out / "text_proj_user.npz", device="cpu")
+    assert np.allclose(projector.vectors([f"profile {u}" for u in range(N_USERS)]), vectors, atol=1e-6)
+
+    md = (out / "profile_prompt.md").read_text(encoding="utf-8")
+    assert md.startswith("# 사용자 프로필 프롬프트") and USER_PROMPT in md and PROMPT not in md
+    assert '"max_tokens": 7' in md and "2020:user:<user_id>" in md and mp.USER_HEAD in md and "User comments" in md
+    assert "고른 사용자: 2명" in md
+    assert md.index("(user_id U3)") < md.index("user raw 3") < md.index("profile 3") < md.index("(user_id U0)")
+    assert "user raw 1" not in md and "Some users say" not in md
+
+    m = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    assert (m["modelVersion"], m["normalized"], m["score"], m["users"]["rows"]) == (run.name, True, "cosine", N_USERS)
+    assert "items" not in m and m["profilePrompt"]["examples"] == [USER_IDS[3], USER_IDS[0]]
+    assert "사용자 텍스트 투영망" in m["method"] and "export_text/text_proj_item.npz" in m["scoreNote"]
+    assert m["source"]["profileTexts"] == "llm/user_llm_profiles.jsonl" and m["projection"]["weights"] == "text_proj_user.npz"
+    assert m["sha256"] == {name: mp.file_hash(out / name) for name in et.USER.files}
+    item_manifest = json.loads((run / "export_text" / "manifest.json").read_text(encoding="utf-8"))
+    assert "export_text_user/text_proj_user.npz" in item_manifest["scoreNote"]
+
+    assert et.main([str(run), "--entity", "user", "--examples", USER_IDS[0], "--device", "cpu"]) == 2   # only once
+
+
 def test_text_free_run_is_refused(tmp_path, capsys):
     _, run = trained(tmp_path, {**TOY, **NO_TEXT})
     assert et.main([str(run), "--examples", ITEM_IDS[0], "--device", "cpu"]) == 2
     assert "투영망이 학습되지 않았습니다" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("examples, message", [("nope", "item_list에 없는"), (f"{ITEM_IDS[0]},{ITEM_IDS[0]}", "서로 다른")])
-def test_bad_examples(tmp_path, fake_encoder, capsys, examples, message):
+@pytest.mark.parametrize("entity, examples, message", [
+    ("item", "nope", "item_list에 없는"), ("item", f"{ITEM_IDS[0]},{ITEM_IDS[0]}", "서로 다른"),
+    ("user", ITEM_IDS[0], "user_list에 없는"),                                # an item id for the user side
+])
+def test_bad_examples(tmp_path, fake_encoder, capsys, entity, examples, message):
     _, run = trained(tmp_path)
-    assert et.main([str(run), "--examples", examples, "--device", "cpu"]) == 2
-    assert message in capsys.readouterr().out and not (run / "export_text").exists()
+    assert et.main([str(run), "--entity", entity, "--examples", examples, "--device", "cpu"]) == 2
+    assert message in capsys.readouterr().out
+    assert not (run / "export_text").exists() and not (run / "export_text_user").exists()
 
 
 def test_a_failed_check_leaves_nothing(tmp_path, fake_encoder, monkeypatch, capsys):
@@ -137,8 +195,12 @@ def test_profile_texts_not_the_embedded_ones(tmp_path, fake_encoder, capsys):
     ours, run = trained(tmp_path)
     jsonl(ours.profile / "llm" / "item_llm_profiles.jsonl",
           [{"item_idx": i, "item_id": ITEM_IDS[i], "text": f"profile {i} again"} for i in range(N_ITEMS)])
+    jsonl(ours.profile / "llm" / "user_llm_profiles.jsonl",
+          [{"user_idx": u, "user_id": USER_IDS[u], "text": f"profile {u} again"} for u in range(N_USERS)])
     assert et.main([str(run), "--examples", ITEM_IDS[0], "--device", "cpu"]) == 3
     assert "임베딩을 만든 파일이 아닙니다" in capsys.readouterr().out
+    assert et.main([str(run), "--entity", "user", "--examples", USER_IDS[0], "--device", "cpu"]) == 3
+    assert "user_llm_profiles.jsonl이 없거나 임베딩을 만든 파일이 아닙니다" in capsys.readouterr().out
 
 
 # ---------------------------------------------------------------- project_text.py alone
