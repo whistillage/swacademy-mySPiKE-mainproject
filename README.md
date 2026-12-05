@@ -26,6 +26,7 @@ mySPiKE/
     └── <domain>/
         ├── raw/            data team submission (the 5 spec files only)
         ├── DATA_CARD.md    notes from the data team, if any (outside raw/)
+        ├── holdout_manifest.json, holdout_item_ids.txt   a copy with items taken out (tools/holdout_items.py)
         ├── prep/<ver>/     preprocessing output
         ├── profile/<ver>_<method>/   profiles (Step 3) + embeddings (Step 4)
         │   ├── raw/        item_raw_profiles.jsonl ...
@@ -46,7 +47,7 @@ Python 3.10 이상. 패키지 파일은 두 개다: `requirements.txt`(가벼운
 
 | 실행하는 것 | 필요한 패키지 |
 |---|---|
-| `validate_dataset.py`, `preprocess.py`, `make_profiles.py`의 원시 프로필 단계(`item_raw`, `aux_raw`, `user_raw`), `tools/convert_book.py`, `tools/make_noisy_book.py` | 없음 (표준 라이브러리만) |
+| `validate_dataset.py`, `preprocess.py`, `make_profiles.py`의 원시 프로필 단계(`item_raw`, `aux_raw`, `user_raw`), `tools/convert_book.py`, `tools/make_noisy_book.py`, `tools/holdout_items.py` | 없음 (표준 라이브러리만) |
 | `make_profiles.py`의 LLM 단계(`item_llm`, `aux_llm`, `user_llm`) | `openai` (`requirements.txt`) + llama.cpp 서버 (아래 「LLM 서버」), 또는 Claude 설정이면 `anthropic` + API 키 (아래 「Claude API」) |
 | `make_embeddings.py`, `tools/check_author_embeddings.py` | `torch`, `transformers`, `numpy` (`requirements-gpu.txt`) |
 | `train.py`, `tools/export_embeddings.py` | `torch`, `torch_geometric`, `torch_scatter`, `scipy`, `numpy`, `tensorboard` (`requirements-gpu.txt`) |
@@ -275,6 +276,15 @@ python tools/convert_book.py ../SPiKE/spike/datasets/kg/amazon-book_kg data/book
 
 # 일부러 참고 조건을 어긴 시험용 데이터 (data/book_noisy/raw/ + noisy_manifest.json)
 python tools/make_noisy_book.py data/book/raw data/book_noisy
+
+# 상품 몇 개를 통째로 뺀 사본 도메인 (학습이 한 번도 보지 않은 상품으로 시험할 때)
+python tools/holdout_items.py data/<domain> ids.txt data/<새 도메인>
+#   ids.txt: 한 줄에 상품 ID 하나. items.csv의 그 행, 그 상품이 든 interactions.jsonl 행, 그 상품이 head나 tail인 kg.csv 행을 뺀다
+#   빼고 나서 고립된 것(트리플이 없어진 상품, 상품과 연결이 없어진 aux, 쓰이지 않게 된 관계)도 함께 뺀다. 남은 행은 원본 바이트 그대로
+#   최소 구매 수 밑으로 내려간 사용자는 다른 도메인처럼 전처리가 뺀다
+#   출력: data/<새 도메인>/raw/ + holdout_item_ids.txt + holdout_manifest.json (원본·출력 해시, 뺀 것, 전처리가 더 뺄 사용자 수)
+#   새 도메인은 다른 도메인과 같이 prompts/<새 도메인>.json을 두고 run_pipeline.py로 돌린다
+#   종료 코드: 0 완료 / 2 사용 오류 (items.csv에 없는 ID, 두 번 나온 ID, raw/가 이미 있음) / 3 다시 읽은 출력이 예상과 다름
 ```
 
 ## 문서 (`docs/`)
