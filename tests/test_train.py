@@ -39,6 +39,11 @@ def test_repo_notext_config_differs_only_in_the_text_weights():
     assert tr.load_config(ROOT / "configs" / "train" / "spike-notext.json") == {**AUTHOR_BOOK, **NO_TEXT}
 
 
+def test_repo_layer3_config_differs_only_in_the_layer_count():
+    """Step 7 (room v4a / v4b): one more propagation layer, everything else the authors' setting."""
+    assert tr.load_config(ROOT / "configs" / "train" / "spike-layer3.json") == {**AUTHOR_BOOK, "layer_num": 3}
+
+
 def test_repo_small_config_differs_only_in_batch_and_mask_size():
     """Step 7-5 (supply, about 200 train pairs): batches of 32 instead of one batch per epoch, and the KG edges
     masked per step cut to the share the authors' 256 is of book's sampled edges."""

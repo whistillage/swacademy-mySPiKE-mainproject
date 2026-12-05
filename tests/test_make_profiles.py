@@ -174,7 +174,8 @@ def test_repo_domain_files_declare_their_language():
     """supply (company disclosures and news in Korean) is the only Korean domain so far."""
     assert all(mp.input_language(mp.load_prompts(d)) == "ko" for d in ("supply_v1", "supply_v2"))
     assert all(mp.input_language(mp.load_prompts(d)) == "en"
-               for d in ("book", "interior_dining_v3", "interior_room_v1", "supplement_v1", "poetry_v1", "poetry_v2"))
+               for d in ("book", "interior_dining_v3", "interior_room_v1", "interior_room_v4a", "interior_room_v4b",
+                         "supplement_v1", "poetry_v1", "poetry_v2"))
 
 
 @pytest.mark.parametrize("data, message", [
