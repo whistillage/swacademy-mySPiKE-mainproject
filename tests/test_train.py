@@ -120,12 +120,14 @@ def test_evaluate_leaves_history_out_and_averages_users():
 # ---------------------------------------------------------------- our data layout
 
 N_USERS, N_ITEMS, N_ENTITIES, DIM = 6, 8, 6, 8
+AUX_IDS = [f"{('style', 'brand')[a % 2]}:A{a}" for a in range(N_ENTITIES)]
+RELATIONS = ["in_category", "by_brand", "has_style"]
 
 
 class Ours:
     """A domain folder in our layout: prep/v1, profile/v1_toy and its embeddings emb/enc, with the records
     chained as the pipeline writes them. 6 users with 3 train, 1 valid and 1 test item each, 8 items, 6 aux
-    nodes, 3 relations, 8-d text vectors."""
+    nodes (aux_list.csv), 3 relations (relation_list.csv), 8-d text vectors."""
 
     def __init__(self, root: Path):
         self.domain = root / "toy"
@@ -142,6 +144,14 @@ class Ours:
         kg = [(i, i % 3, N_ITEMS + i % N_ENTITIES) for i in range(N_ITEMS)]
         kg += [(i, (i + 1) % 3, N_ITEMS + (i + 2) % N_ENTITIES) for i in range(N_ITEMS)]
         self.write_kg(kg)
+        (self.prep / "aux_list.csv").write_text(                        # rows not in index order, a name with a comma
+            "aux_id,aux_idx,node_idx,name,aux_type\n" + "".join(
+                f'{AUX_IDS[a]},{a},{N_ITEMS + a},"Aux {a}, toy",{AUX_IDS[a].split(":")[0]}\n'
+                for a in reversed(range(N_ENTITIES))))
+        (self.prep / "relation_list.csv").write_text(
+            "relation,rel_idx,head_type,tail_type,sentence,reverse_sentence\n" + "".join(
+                f"{rel},{r},item,aux,{{head}} {rel} {{tails}},{{tail}} {rel} of {{head}}\n"
+                for r, rel in reversed(list(enumerate(RELATIONS)))))
         self.write_prep_meta(n_relations=3)
         for name, first, count in (("user", 0, N_USERS), ("item", 0, N_ITEMS), ("aux", N_ITEMS, N_ENTITIES)):
             self.write_npz(name, range(first, first + count))

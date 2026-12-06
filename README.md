@@ -37,7 +37,7 @@ mySPiKE/
         ├── prompt_trial/<YYYYMMDD-HHMMSS>/   prompt trials: trial.md, trial.jsonl, meta.json (Step 6)
         └── train/<YYYYMMDD-HHMMSS>_<config>/   one folder per training run (Step 5)
             ├── meta.json, train.log, best.pth, tensorboard/
-            ├── export/     final user / item vectors for a service (tools/export_embeddings.py)
+            ├── export/     final user / item vectors + the serving bundle files (tools/export_embeddings.py)
             ├── export_text/  projected item text vectors, projection, profile prompt (tools/export_text_vectors.py)
             └── export_text_user/  the same for users (tools/export_text_vectors.py --entity user)
 ```
@@ -245,13 +245,15 @@ python train.py data/<domain> --profile v1_qwen3-4b --embedding simcse-roberta-l
 #     meta.json: 입력 버전과 해시, 설정, 환경, 상태(incomplete / done), best epoch, valid·test 결과
 #   종료 코드: 0 성공 / 2 설정 오류 / 3 추적 오류 (입력 기록이 서로 맞지 않음)
 
-# 서비스용 최종 벡터 내보내기 (끝난 학습 하나에서. 점수 = 사용자 벡터 · 상품 벡터, 정규화 없음)
+# 서비스용 최종 벡터와 서빙 묶음 내보내기 (끝난 학습 하나에서. 점수 = 사용자 벡터 · 상품 벡터, 정규화 없음)
 python tools/export_embeddings.py data/<domain>/train/<YYYYMMDD-HHMMSS>_spike
 #   출력: <학습 폴더>/export/
 #     user_emb.f32, item_emb.f32: float32 little-endian, 행 우선 [개수, 64], 머리글 없음
 #     user_ids.txt, item_ids.txt: n번째 줄 = 벡터 n번째 행의 원래 ID
 #     sample_scores.csv: 확인용 사용자 3명 x 상위 상품 5개와 점수 (산 상품 제외)
-#     manifest.json: 형식, 학습 출처, 확인 결과, 파일 해시
+#     purchases.txt: n번째 줄 = 사용자 n행이 산 상품의 행 번호 (train, valid, test 전부, 오름차순, 공백 구분)
+#     items.csv, kg.csv, auxs.csv, relations.csv: 데이터 명세서 형식. 학습에 쓴 prep에서 만들어 모델이 아는 상품만
+#     manifest.json: 형식(formatVersion 2), 학습 출처, 확인 결과, 파일 해시
 #   내보낸 파일로 test 점수를 다시 계산해 meta.json과 맞을 때만 export/가 생긴다
 #   종료 코드: 0 성공 / 2 사용 오류 (끝나지 않은 학습, export/가 이미 있음) / 3 추적 오류 (학습 후 입력이 바뀜, 점수 불일치)
 

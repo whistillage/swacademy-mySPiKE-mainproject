@@ -15,7 +15,7 @@ for _name in ("scipy", "torch_scatter", "torch_geometric", "tensorboard"):
 
 import make_profiles as mp  # noqa: E402
 import train as tr  # noqa: E402
-from test_train import N_ITEMS, N_USERS, TOY, Ours, write_config  # noqa: E402
+from test_train import AUX_IDS, N_ENTITIES, N_ITEMS, N_USERS, RELATIONS, TOY, Ours, write_config  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
 import export_embeddings as ee  # noqa: E402
@@ -36,6 +36,13 @@ def trained(tmp_path: Path):
     return ours, run
 
 
+def read_csv(file: Path) -> tuple:
+    """(header, rows as tuples)."""
+    with open(file, encoding="utf-8", newline="") as f:
+        rows = list(csv.reader(f))
+    return tuple(rows[0]), [tuple(r) for r in rows[1:]]
+
+
 def test_export(tmp_path):
     ours, run = trained(tmp_path)
     assert ee.main([str(run), "--device", "cpu", "--top", "2"]) == 0
@@ -52,9 +59,26 @@ def test_export(tmp_path):
     assert (out / "user_ids.txt").read_text(encoding="utf-8").splitlines() == USER_IDS     # index order
     assert (out / "item_ids.txt").read_text(encoding="utf-8").splitlines() == ITEM_IDS
 
+    purchases = (out / "purchases.txt").read_text(encoding="utf-8").splitlines()
+    assert purchases == [" ".join(map(str, sorted(ee.bought(data, u)))) for u in range(N_USERS)]
+    assert (purchases[0], purchases[5]) == ("0 1 2 3 4", "0 1 5 6 7")  # train, valid, test together, ascending
+
+    assert read_csv(out / "items.csv") == (("item_id", "name"), [(ITEM_IDS[i], f"Item {i}") for i in range(N_ITEMS)])
+    assert read_csv(out / "auxs.csv") == (("aux_id", "name", "aux_type"),
+                                          [(a, f"Aux {n}, toy", a.split(":")[0]) for n, a in enumerate(AUX_IDS)])
+    header, relations = read_csv(out / "relations.csv")
+    assert header == ("relation", "head_type", "tail_type", "sentence", "reverse_sentence")
+    assert relations == [(r, "item", "aux", f"{{head}} {r} {{tails}}", f"{{tail}} {r} of {{head}}") for r in RELATIONS]
+    _, triples = read_csv(ours.prep / "kg.csv")                        # numbers back to the spec's ids
+    assert read_csv(out / "kg.csv") == (("head_type", "head", "relation", "tail_type", "tail"),
+                                        [("item", ITEM_IDS[int(h)], RELATIONS[int(r)], "aux", AUX_IDS[int(t) - N_ITEMS])
+                                         for h, r, t in triples])
+
     m = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
-    assert (m["modelVersion"], m["dataset"], m["dim"], m["dtype"], m["score"], m["normalized"]) == \
-        (run.name, "toy", TOY["embedding_size"], "float32", "dot", False)
+    assert (m["formatVersion"], m["modelVersion"], m["dataset"], m["dim"], m["dtype"], m["score"], m["normalized"]) == \
+        (2, run.name, "toy", TOY["embedding_size"], "float32", "dot", False)
+    assert m["attributes"]["rows"] == {"items.csv": N_ITEMS, "kg.csv": len(triples), "auxs.csv": N_ENTITIES,
+                                       "relations.csv": len(RELATIONS)}
     assert m["source"]["test"] == meta["test"] and m["check"]["maxAbsDiff"] <= ee.TOLERANCE
     assert m["check"]["testFromFiles"] == pytest.approx(meta["test"], abs=ee.TOLERANCE)
     assert m["sha256"] == {name: mp.file_hash(out / name) for name in ee.FILES}
@@ -85,6 +109,15 @@ def test_a_failed_check_leaves_nothing(tmp_path, monkeypatch, capsys):
     assert ee.main([str(run), "--device", "cpu"]) == 3
     assert "test 점수가 meta.json과 다릅니다" in capsys.readouterr().out
     assert sorted(p.name for p in run.iterdir()) == ["best.pth", "meta.json", "tensorboard", "train.log"]
+
+
+def test_a_kg_node_not_in_the_lists(tmp_path, capsys):
+    ours, run = trained(tmp_path)
+    text = (ours.prep / "aux_list.csv").read_text()
+    (ours.prep / "aux_list.csv").write_text(text.replace(f",{N_ITEMS},", f",{N_ITEMS + N_ENTITIES},"))  # aux 0 moved
+    assert ee.main([str(run), "--device", "cpu"]) == 3
+    assert "없는 번호가 있습니다" in capsys.readouterr().out
+    assert not (run / "export").exists()
 
 
 def test_inputs_changed_since_training(tmp_path, capsys):

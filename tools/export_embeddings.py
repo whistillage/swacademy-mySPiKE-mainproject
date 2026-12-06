@@ -1,4 +1,5 @@
-"""Export a trained run's final user and item vectors for a service (Step 7).
+"""Export a trained run's final user and item vectors for a service (Step 7), with the rest of the serving bundle
+the recommendation server reads (Step 8).
 
     python tools/export_embeddings.py data/<domain>/train/<run> [--device cuda] [--top 5]
 
@@ -8,7 +9,10 @@ evaluates: SPiKE.generate() with the run's best.pth. Writes <run>/export/:
     user_emb.f32, item_emb.f32   float32, little-endian, row-major [rows, dim], no header
     user_ids.txt, item_ids.txt   line n = the original id (raw data) of row n
     sample_scores.csv            3 users (few, middle, many train items) x their top items, with scores
-    manifest.json                the format, the run it came from, the check below, file hashes
+    purchases.txt                line n = the item rows user row n bought (train, valid, test), ascending
+    items.csv, kg.csv,           the data spec's files, rebuilt from the run's prep: only the items the model
+    auxs.csv, relations.csv      knows, items.csv row n = item row n
+    manifest.json                the format (formatVersion 2), the run it came from, the check below, file hashes
 
 Before exporting, the run's inputs must still have the hashes in its meta.json. After writing, the files are
 read back and the test Recall / NDCG are computed again from them (train.evaluate); they must match the
@@ -33,7 +37,13 @@ import train as tr  # noqa: E402
 
 TOLERANCE = 1e-4                        # largest |test metric from the files - test metric in meta.json|
 SAMPLE_QUANTILES = (0.1, 0.5, 0.9)      # sample users: few, middle, many train items
-FILES = ("user_emb.f32", "item_emb.f32", "user_ids.txt", "item_ids.txt", "sample_scores.csv")
+FORMAT_VERSION = 2                      # 2: the serving bundle files added (Step 8)
+SPEC_COLUMNS = {"items.csv": ("item_id", "name"),               # the data spec's columns, in its order
+                "kg.csv": ("head_type", "head", "relation", "tail_type", "tail"),
+                "auxs.csv": ("aux_id", "name", "aux_type"),
+                "relations.csv": ("relation", "head_type", "tail_type", "sentence", "reverse_sentence")}
+FILES = ("user_emb.f32", "item_emb.f32", "user_ids.txt", "item_ids.txt", "sample_scores.csv", "purchases.txt",
+         *SPEC_COLUMNS)
 
 
 class UsageError(Exception):
@@ -147,22 +157,63 @@ def sample_rows(users, items, data, user_list: list, item_list: list, top: int) 
     return rows
 
 
-def write_files(folder: Path, users, items, user_list: list, item_list: list, samples: list):
+def purchase_lines(data, n_users: int) -> str:
+    """purchases.txt: line n = the item rows user row n bought (bought(): what sample_scores.csv leaves out)."""
+    return "".join(" ".join(str(i) for i in sorted(bought(data, u))) + "\n" for u in range(n_users))
+
+
+def spec_tables(prep_dir: Path, item_list: list) -> dict:
+    """The data spec's items.csv, kg.csv, auxs.csv and relations.csv rows, rebuilt from the run's prep: its id lists
+    in index order, and its kg.csv with the node and relation numbers turned back into ids."""
+    prep = tr.read_json(prep_dir / "meta.json")
+    aux_list = read_list(prep_dir / "aux_list.csv", "aux_idx", int(prep["n_aux"]))
+    relation_list = read_list(prep_dir / "relation_list.csv", "rel_idx", int(prep["n_relations"]))
+    nodes = {int(r["node_idx"]): ("item", r["item_id"]) for r in item_list}
+    nodes.update({int(r["node_idx"]): ("aux", r["aux_id"]) for r in aux_list})
+    if len(nodes) != len(item_list) + len(aux_list):
+        raise mp.TrackingError(f"{prep_dir}의 item_list.csv와 aux_list.csv에 같은 node_idx가 있습니다")
+    relations = dict(enumerate(r["relation"] for r in relation_list))
+    with open(prep_dir / "kg.csv", encoding="utf-8", newline="") as f:
+        triples = [(int(r["head"]), int(r["relation"]), int(r["tail"])) for r in csv.DictReader(f)]
+    try:
+        kg = [{"head_type": nodes[h][0], "head": nodes[h][1], "relation": relations[r],
+               "tail_type": nodes[t][0], "tail": nodes[t][1]} for h, r, t in triples]
+    except KeyError as e:
+        raise mp.TrackingError(f"{prep_dir / 'kg.csv'}에 item_list.csv·aux_list.csv·relation_list.csv에 없는 "
+                               f"번호가 있습니다: {e}") from None
+    tables = {}
+    for name, rows in (("items.csv", item_list), ("kg.csv", kg), ("auxs.csv", aux_list),
+                       ("relations.csv", relation_list)):
+        try:
+            tables[name] = [{c: r[c] for c in SPEC_COLUMNS[name]} for r in rows]
+        except KeyError as e:
+            raise mp.TrackingError(f"{prep_dir}에서 {name}을 만들 {e} 칸이 없습니다") from None
+    return tables
+
+
+def write_files(folder: Path, users, items, user_list: list, item_list: list, samples: list, purchases: str,
+                tables: dict):
     import numpy as np
     folder.mkdir()
     for name, vectors in (("user_emb.f32", users), ("item_emb.f32", items)):
         np.ascontiguousarray(vectors, dtype="<f4").tofile(folder / name)
     for name, rows, column in (("user_ids.txt", user_list, "user_id"), ("item_ids.txt", item_list, "item_id")):
         (folder / name).write_text("".join(r[column] + "\n" for r in rows), encoding="utf-8", newline="\n")
-    with open(folder / "sample_scores.csv", "w", encoding="utf-8", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=list(samples[0]) if samples else ["user_id"], lineterminator="\n")
-        w.writeheader()
-        w.writerows(samples)
+    (folder / "purchases.txt").write_text(purchases, encoding="utf-8", newline="\n")
+    tables = {"sample_scores.csv": samples, **tables}
+    for name, rows in tables.items():
+        columns = SPEC_COLUMNS.get(name) or (list(rows[0]) if rows else ["user_id"])
+        with open(folder / name, "w", encoding="utf-8", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=columns, lineterminator="\n")
+            w.writeheader()
+            w.writerows(rows)
 
 
-def manifest(run: Path, meta: dict, dim: int, n_users: int, n_items: int, top: int, check: dict, hashes: dict) -> dict:
+def manifest(run: Path, meta: dict, dim: int, n_users: int, n_items: int, top: int, check: dict, hashes: dict,
+             tables: dict) -> dict:
     git = mp.git_info()
     return {
+        "formatVersion": FORMAT_VERSION,
         "modelVersion": run.name,
         "dataset": meta["domain"],
         "createdAt": mp.now(),
@@ -176,6 +227,11 @@ def manifest(run: Path, meta: dict, dim: int, n_users: int, n_items: int, top: i
         "sample": {"file": "sample_scores.csv", "users": "train 상품 수가 적은·중간·많은 사용자 3명 (10%, 50%, 90% 지점)",
                    "top": top, "excluded": "그 사용자가 데이터(train, valid, test)에서 산 상품",
                    "scoreNote": "float32 벡터를 float64로 내적한 값"},
+        "purchases": {"file": "purchases.txt",
+                      "note": "n번째 줄 = 사용자 n행이 데이터(train, valid, test)에서 산 상품의 행 번호. 오름차순, 공백 구분"},
+        "attributes": {"files": list(SPEC_COLUMNS), "rows": {name: len(rows) for name, rows in tables.items()},
+                       "note": "「데이터 명세서」 형식과 ID. 학습에 쓴 prep에서 만들어 모델이 아는 상품만 들어 있다. "
+                               "items.csv의 n번째 행 = 상품 n행"},
         "source": {"run": f"data/{meta['domain']}/train/{run.name}", "prepVersion": meta["prep_version"],
                    "profileVersion": meta["profile_version"], "embedding": meta["embedding"],
                    "config": meta["config_file"], "bestEpoch": meta["best_epoch"],
@@ -197,13 +253,15 @@ def export(run: Path, device: str, top: int, log=print) -> Path:
     n_users, n_items = data.counts["user_num"], data.counts["item_num"]
     user_list = read_list(inputs.prep_dir / "user_list.csv", "user_idx", n_users)
     item_list = read_list(inputs.prep_dir / "item_list.csv", "item_idx", n_items)
+    tables = spec_tables(inputs.prep_dir, item_list)
+    purchases = purchase_lines(data, n_users)
     users, items = final_vectors(run, meta, data, device)
     log(f"벡터: 사용자 {users.shape}, 상품 {items.shape}")
 
     shutil.rmtree(tmp, ignore_errors=True)
     try:
         samples = sample_rows(users, items, data, user_list, item_list, top)
-        write_files(tmp, users, items, user_list, item_list, samples)
+        write_files(tmp, users, items, user_list, item_list, samples, purchases, tables)
         back_users, back_items = read_vectors(tmp / "user_emb.f32", n_users), read_vectors(tmp / "item_emb.f32", n_items)
         files = metrics_from_files(back_users, back_items, data, meta, device)
         diff = max(abs(files[k] - meta["test"][k]) for k in meta["test"])
@@ -212,7 +270,8 @@ def export(run: Path, device: str, top: int, log=print) -> Path:
             raise mp.TrackingError(f"내보낸 벡터로 계산한 test 점수가 meta.json과 다릅니다 (최대 차이 {diff:.2e}): "
                                    f"{files} / {meta['test']}")
         hashes = {name: mp.file_hash(tmp / name) for name in FILES}
-        doc = manifest(run, meta, users.shape[1], n_users, n_items, top, {"files": files, "diff": diff}, hashes)
+        doc = manifest(run, meta, users.shape[1], n_users, n_items, top, {"files": files, "diff": diff}, hashes,
+                       tables)
         mp.write_atomic(tmp / "manifest.json", json.dumps(doc, ensure_ascii=False, indent=2) + "\n")
         tmp.rename(out)
     finally:
