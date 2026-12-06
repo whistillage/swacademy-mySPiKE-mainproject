@@ -5,7 +5,7 @@
 - 원본: SPiKE-pytorch, 논문 "Enriching Semantic Profiles into Knowledge Graph for Recommender Systems Using Large Language Models" (Ahn, Shin, Seo, KDD 2026)의 공식 구현 중 `spike/` 폴더. 저자 README에 따르면 SSLRec(https://github.com/HKUDS/SSLRec)을 바탕으로 만들었다.
 - 라이선스: Apache License 2.0. 원문은 [`LICENSE-SPiKE.txt`](LICENSE-SPiKE.txt) (저자 저장소의 `LICENSE` 그대로).
 - 가져온 날: 2026-11-30. 받아 둔 저자 저장소 사본에서 가져왔다.
-- 설계: 「SPiKE 학습 설계서」 (`docs/SPiKE_학습_설계서.pdf`)
+- 설계: 「SPiKE 학습 설계서」 (`docs/5_training/SPiKE_학습_설계서.pdf`)
 
 ## 저자 코드에서 온 파일
 

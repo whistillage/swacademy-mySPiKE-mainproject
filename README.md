@@ -21,7 +21,7 @@ mySPiKE/
 ├── prompts/                domain files: LLM prompts per domain, e.g. book.json (_sample.json: template)
 ├── tools/                  one-off helpers (e.g. author book data -> spec format)
 ├── tests/                  pytest
-├── docs/                   design documents (PDF)
+├── docs/                   design documents (PDF), one folder per step: 1_data/ ... 7_experiment/
 └── data/                   project data, not tracked by git
     └── <domain>/
         ├── raw/            data team submission (the 5 spec files only)
@@ -292,26 +292,28 @@ python tools/holdout_items.py data/<domain> ids.txt data/<새 도메인>
 
 ## 문서 (`docs/`)
 
+문서는 단계별 폴더(`1_data/` … `7_experiment/`)에 둔다. 여러 단계에 걸친 문서는 `docs/` 바로 아래에 둔다.
+
 | 문서 | 내용 |
 |---|---|
-| SPiKE_데이터_명세서 | 구축팀 제출 형식 (raw/ 5개 파일) |
-| SPiKE_데이터셋_구조_보고서 | 저자 배포 데이터 분석 |
-| SPiKE_데이터_전처리_설계서 | Step 2 설계 |
+| 1_data/SPiKE_데이터_명세서 | 구축팀 제출 형식 (raw/ 5개 파일) |
+| 1_data/SPiKE_데이터셋_구조_보고서 | 저자 배포 데이터 분석 |
+| 2_preprocessing/SPiKE_데이터_전처리_설계서 | Step 2 설계 |
+| 2_preprocessing/SPiKE_데이터_전처리_구현_결과_보고서 | 검증·전처리 구현과 확인 결과 |
+| 3_profile/SPiKE_LLM_프로필_설계서 | Step 3 원시·LLM 프로필 설계 |
+| 4_embedding/SPiKE_임베딩_설계서 | Step 4 프로필 텍스트 임베딩 설계와 book 실행 결과 |
+| 5_training/SPiKE_학습_설계서 | Step 5 학습 설계와 book 결과: 저자 코드 가져오기, 우리 데이터 연결, valid로 모델 고르기, 저자 숫자와의 비교 |
+| 5_training/SPiKE_book_학습_결과_보고서 | book 학습 실행의 기록 (Step 7 실험의 기준): 입력·설정·환경, 결과와 학습 곡선, 저자 결과와의 비교, 시간·메모리, 실행 간 차이 |
+| 6_generalization/SPiKE_도메인_일반화_설계서 | Step 6 설계와 결과: 도메인마다 달라지는 것, 새 도메인 추가 절차, 도메인 파일, 한 명령 파이프라인, 프롬프트 시험 생성 |
+| 7_experiment/SPiKE_interior_학습_결과_보고서 | interior 첫 전체 실행의 기록 (Step 7 interior 실험의 기준): 단계별 시간과 결과, 입력·설정·환경, 결과와 학습 곡선, 인기순 추천·book과의 비교 |
+| 7_experiment/SPiKE_interior_반복_학습_실험_보고서 | Step 7 첫 실험: interior를 같은 설정으로 반복 학습했을 때 결과의 차이와, 이후 실험의 비교 기준 |
+| 7_experiment/SPiKE_interior_텍스트_제거_실험_보고서 | Step 7 두 번째 실험: interior에서 프로필 텍스트를 끄고 학습한 결과 (v2 seed 3개, v3 + Claude 프로필 1회)와, 텍스트가 성능을 올리지 못한 원인 분석, 지식 그래프 변경의 몫 |
+| 7_experiment/SPiKE_interior_dining_v3_학습_결과_보고서 | 구축팀 v3 데이터 + Claude API 프로필로 한 전체 실행의 기록 (v3 실험의 기준): v2와 달라진 것, 결과와 판단, 추천 특성, 서비스용 벡터 내보내기 |
+| 7_experiment/SPiKE_interior_room_v1_학습_결과_보고서 | 구축팀의 두 번째 interior 데이터셋(방 꾸미기) 첫 전체 실행의 기록 (room 실험의 기준): dining과 다른 점, 결과와 인기순 비교, 추천 특성, 다음 실험 후보 |
+| 7_experiment/SPiKE_interior_room_v4_학습_결과_보고서 | 구축팀 room v4 데이터의 기록: 카테고리 짝 관계(v4b)와 전파 층 3의 효과, 같은 데이터 두 번 학습으로 잰 흔들림과 판단, 추천의 카테고리 구성과 상품 이웃, 구축팀에 보낸 벡터 |
+| 7_experiment/SPiKE_supply_v1_학습_결과_보고서 | 첫 한국어 도메인 supply(자동차 공급망 대체 조달) 첫 전체 실행의 기록: 정한 것(한국어 처리, 사용자 기준, 학습 설정 2가지), 전체 순위와 품목 안 순위 평가, 데이터 부족, 구축팀 요청 |
+| 7_experiment/SPiKE_supply_v2_학습_결과_보고서 | supply v2(수출 경로, 분기 사용자 추가) 첫 전체 실행의 기록: 학습 없는 규칙과의 비교, 점수가 높은 이유(분기 사용자), 기업 사용자의 품목 안 순위, 데이터 품질, 구축팀 요청 |
+| 7_experiment/SPiKE_supplement_v1_학습_결과_보고서 | 영양제 추천 도메인 supplement 첫 전체 실행의 기록 (supplement 실험의 기준): 정한 것(사용자 10건·상품 5건 기준, 구축팀 도메인 파일), 결과와 인기순 비교, 상담 권유 문장, 추천 특성, 전체 데이터에 필요한 GPU |
+| 7_experiment/SPiKE_poetry_v2_학습_결과_보고서 | 시집 추천 도메인 poetry(Goodreads) 첫 전체 실행의 기록 (poetry 실험의 기준): v1에서 멈춘 이유와 v2, 결과와 인기순·학습 없는 규칙 비교, 리뷰 없는 책의 "정보가 없다" 프로필, 비슷한 책 연결, 추천 특성 |
 | SPiKE_데이터_디렉토리_규약 | data/ 폴더 구조 |
-| SPiKE_데이터_전처리_구현_결과_보고서 | 검증·전처리 구현과 확인 결과 |
-| SPiKE_LLM_프로필_설계서 | Step 3 원시·LLM 프로필 설계 |
-| SPiKE_임베딩_설계서 | Step 4 프로필 텍스트 임베딩 설계와 book 실행 결과 |
-| SPiKE_학습_설계서 | Step 5 학습 설계와 book 결과: 저자 코드 가져오기, 우리 데이터 연결, valid로 모델 고르기, 저자 숫자와의 비교 |
-| SPiKE_book_학습_결과_보고서 | book 학습 실행의 기록 (Step 7 실험의 기준): 입력·설정·환경, 결과와 학습 곡선, 저자 결과와의 비교, 시간·메모리, 실행 간 차이 |
-| SPiKE_도메인_일반화_설계서 | Step 6 설계와 결과: 도메인마다 달라지는 것, 새 도메인 추가 절차, 도메인 파일, 한 명령 파이프라인, 프롬프트 시험 생성 |
-| SPiKE_interior_학습_결과_보고서 | interior 첫 전체 실행의 기록 (Step 7 interior 실험의 기준): 단계별 시간과 결과, 입력·설정·환경, 결과와 학습 곡선, 인기순 추천·book과의 비교 |
-| SPiKE_interior_반복_학습_실험_보고서 | Step 7 첫 실험: interior를 같은 설정으로 반복 학습했을 때 결과의 차이와, 이후 실험의 비교 기준 |
-| SPiKE_interior_텍스트_제거_실험_보고서 | Step 7 두 번째 실험: interior에서 프로필 텍스트를 끄고 학습한 결과 (v2 seed 3개, v3 + Claude 프로필 1회)와, 텍스트가 성능을 올리지 못한 원인 분석, 지식 그래프 변경의 몫 |
-| SPiKE_interior_dining_v3_학습_결과_보고서 | 구축팀 v3 데이터 + Claude API 프로필로 한 전체 실행의 기록 (v3 실험의 기준): v2와 달라진 것, 결과와 판단, 추천 특성, 서비스용 벡터 내보내기 |
-| SPiKE_interior_room_v1_학습_결과_보고서 | 구축팀의 두 번째 interior 데이터셋(방 꾸미기) 첫 전체 실행의 기록 (room 실험의 기준): dining과 다른 점, 결과와 인기순 비교, 추천 특성, 다음 실험 후보 |
-| SPiKE_interior_room_v4_학습_결과_보고서 | 구축팀 room v4 데이터의 기록: 카테고리 짝 관계(v4b)와 전파 층 3의 효과, 같은 데이터 두 번 학습으로 잰 흔들림과 판단, 추천의 카테고리 구성과 상품 이웃, 구축팀에 보낸 벡터 |
-| SPiKE_supply_v1_학습_결과_보고서 | 첫 한국어 도메인 supply(자동차 공급망 대체 조달) 첫 전체 실행의 기록: 정한 것(한국어 처리, 사용자 기준, 학습 설정 2가지), 전체 순위와 품목 안 순위 평가, 데이터 부족, 구축팀 요청 |
-| SPiKE_supply_v2_학습_결과_보고서 | supply v2(수출 경로, 분기 사용자 추가) 첫 전체 실행의 기록: 학습 없는 규칙과의 비교, 점수가 높은 이유(분기 사용자), 기업 사용자의 품목 안 순위, 데이터 품질, 구축팀 요청 |
-| SPiKE_supplement_v1_학습_결과_보고서 | 영양제 추천 도메인 supplement 첫 전체 실행의 기록 (supplement 실험의 기준): 정한 것(사용자 10건·상품 5건 기준, 구축팀 도메인 파일), 결과와 인기순 비교, 상담 권유 문장, 추천 특성, 전체 데이터에 필요한 GPU |
-| SPiKE_poetry_v2_학습_결과_보고서 | 시집 추천 도메인 poetry(Goodreads) 첫 전체 실행의 기록 (poetry 실험의 기준): v1에서 멈춘 이유와 v2, 결과와 인기순·학습 없는 규칙 비교, 리뷰 없는 책의 "정보가 없다" 프로필, 비슷한 책 연결, 추천 특성 |
 | SPiKE_개선_사항 | 추후 과제, 알려진 한계, 구축팀 데이터 개선 요청 (계속 갱신) |
