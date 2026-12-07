@@ -17,6 +17,10 @@ Writes profile/<prep>_<method>/cold/:
     llm_log.jsonl                       one line per LLM answer or failure, appended (make_profiles.py's lines)
     llm_profiles.jsonl                  {"cold_idx", "target_id", "text"}, when all succeeded
     emb/<encoder>/cold_embeddings.npz   ids: target ids, embeddings: float32 [targets, d]
+    emb/<encoder>/cold_context_embeddings.npz, user_context_embeddings.npz
+                                        the market context texts themselves through the same encoder, of the
+                                        targets (cold_context.csv) and of the prep's users (user_context.csv,
+                                        those with a context): the similar-market comparison (design 5.6)
     meta.json                           inputs, config, prompt, statistics, environment, output hashes
     cold.log                            progress lines
 
@@ -46,6 +50,7 @@ RAW_FILE = "raw_profiles.jsonl"
 LOG_FILE = "llm_log.jsonl"
 LLM_FILE = "llm_profiles.jsonl"
 NPZ_FILE = "cold_embeddings.npz"
+CONTEXT_NPZ = {"cold": "cold_context_embeddings.npz", "user": "user_context_embeddings.npz"}
 IDX = "cold_idx"
 KIND = "user"            # the prompt, the LLM settings and the word limit are the user profiles'
 USER_LLM_FILE = Path("llm") / "user_llm_profiles.jsonl"
@@ -150,10 +155,32 @@ async def make_llm(run: mp.Run, cold: Path, meta: dict, rows: list, prompt: str,
     log(f"프로필 완료: {len(rows):,}개, 단어 제한({mp.WORD_LIMITS[KIND]}) 초과 {stats['over_word_limit']:,}")
 
 
-def make_vectors(cold: Path, meta: dict, method: str, enc: me.Settings, user_emb: dict, log):
+class LazyEncoder:
+    """make_embeddings.load_encoder once, at the first call (not at all when nothing is to be encoded)."""
+
+    def __init__(self, enc: me.Settings):
+        self.enc, self.encoder = enc, None
+
+    def __call__(self):
+        if self.encoder is None:
+            self.encoder = me.load_encoder(self.enc)
+        return self.encoder
+
+
+def save_npz(path: Path, ids: list, vectors):
+    import numpy as np
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp")
+    with open(tmp, "wb") as f:
+        np.savez(f, ids=np.array(ids, dtype=str), embeddings=vectors)
+    tmp.replace(path)
+
+
+def make_vectors(cold: Path, meta: dict, method: str, enc: me.Settings, user_emb: dict, log, encoder=None):
     """The cold-start profiles through the encoder of the user vectors (make_embeddings.py's encode)."""
     import numpy as np
 
+    encoder = encoder or LazyEncoder(enc)
     out = cold / "emb" / method / NPZ_FILE
     inputs = {LLM_FILE: meta["llm"]["output"]}
     record = meta["emb"].get(method)
@@ -171,16 +198,11 @@ def make_vectors(cold: Path, meta: dict, method: str, enc: me.Settings, user_emb
     texts = [row["text"] for row in rows]
     record = {"config": enc.as_dict(), "inputs": inputs, "status": "incomplete", "started": mp.now()}
     if texts:
-        encoder = me.load_encoder(enc)
-        vectors, counts = me.encode(encoder, texts, enc)
-        device = me.device_name(encoder.device)
+        vectors, counts = me.encode(encoder(), texts, enc)
+        device = me.device_name(encoder().device)
     else:                                  # no cold-start target in this folder: an empty file of the right width
         vectors, counts, device = np.zeros((0, user_emb["model"]["dim"]), dtype=np.float32), [], None
-    out.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out.with_name(f".{NPZ_FILE}.tmp")
-    with open(tmp, "wb") as f:
-        np.savez(f, ids=np.array([row["target_id"] for row in rows], dtype=str), embeddings=vectors)
-    tmp.replace(out)
+    save_npz(out, [row["target_id"] for row in rows], vectors)
     record.update(model=user_emb["model"], env={**mp.git_info(), "torch": me.package_version("torch"),
                                                 "transformers": me.package_version("transformers"), "device": device},
                   stats=me.kind_stats(vectors, counts, enc.max_length), status="done", finished=mp.now(),
@@ -188,6 +210,56 @@ def make_vectors(cold: Path, meta: dict, method: str, enc: me.Settings, user_emb
     meta["emb"][method] = record
     mp.write_atomic(cold / "meta.json", json.dumps(meta, ensure_ascii=False, indent=2) + "\n")
     log(f"벡터 완료: {len(texts):,}개 x {vectors.shape[1]} -> {out}")
+
+
+def make_context_vectors(run: mp.Run, cold: Path, meta: dict, method: str, enc: me.Settings, user_emb: dict,
+                         context: list, log, encoder=None):
+    """Design 5.6, the similar-market comparison: the market context texts themselves through the same encoder,
+    for the cold-start targets (cold_context.csv) and the prep's users (user_context.csv; a user whose context
+    is empty is left out, there is nothing to compare). Without a cold-start target, or without a user to
+    compare with, nothing is encoded: both files are empty."""
+    import numpy as np
+
+    encoder = encoder or LazyEncoder(enc)
+    folder = cold / "emb" / method
+    paths = {kind: folder / name for kind, name in CONTEXT_NPZ.items()}
+    inputs = {CONTEXT_FILE: mp.file_hash(run.domain_dir / CONTEXT_FILE),
+              mp.USER_CONTEXT_FILE: mp.file_hash(run.domain_dir / mp.USER_CONTEXT_FILE)}
+    records = meta.setdefault("context_emb", {})
+    record = records.get(method)
+    if any(path.exists() for path in paths.values()):
+        problems = (me.differences(record, enc.as_dict(), inputs) if record and record.get("status") == "done"
+                    else ["완료 기록이 없습니다"])
+        problems += [f"{path.name}이 기록 이후 바뀌었거나 없습니다" for path in paths.values()
+                     if record and record.get("outputs", {}).get(path.name) != (mp.file_hash(path) if path.exists()
+                                                                                 else None)]
+        if problems:
+            raise mp.TrackingError(f"{folder}의 시장 문맥 벡터가 이미 있지만 지금과 맞지 않습니다:\n  - "
+                                   + "\n  - ".join(problems) + f"\n다시 만들려면 {', '.join(CONTEXT_NPZ.values())}를 지우세요")
+        log(f"시장 문맥 벡터는 이미 완료되어 건너뜁니다: {folder}")
+        return
+    prep = mp.load_prep(run.prep_dir)
+    texts = mp.load_user_context(run.domain_dir / mp.USER_CONTEXT_FILE, prep)
+    users = [(u, text) for u, text in zip(prep.user_ids, texts) if text.strip()]
+    rows = {"cold": context if users else [], "user": users if context else []}
+    record = {"config": enc.as_dict(), "inputs": inputs, "status": "incomplete", "started": mp.now()}
+    outputs, stats, device = {}, {}, None
+    for kind, path in paths.items():
+        if rows[kind]:
+            vectors, counts = me.encode(encoder(), [text for _, text in rows[kind]], enc)
+            device = me.device_name(encoder().device)
+        else:
+            vectors, counts = np.zeros((0, user_emb["model"]["dim"]), dtype=np.float32), []
+        save_npz(path, [i for i, _ in rows[kind]], vectors)
+        outputs[path.name], stats[kind] = mp.file_hash(path), me.kind_stats(vectors, counts, enc.max_length)
+    record.update(model=user_emb["model"], env={**mp.git_info(), "torch": me.package_version("torch"),
+                                                "transformers": me.package_version("transformers"), "device": device},
+                  stats={**stats, "users_without_context": len(texts) - len(users)}, status="done",
+                  finished=mp.now(), outputs=outputs)
+    records[method] = record
+    mp.write_atomic(cold / "meta.json", json.dumps(meta, ensure_ascii=False, indent=2) + "\n")
+    log(f"시장 문맥 벡터 완료: 대상 {len(rows['cold']):,}개, 사용자 {len(rows['user']):,}명 "
+        f"(문맥이 빈 사용자 {len(texts) - len(users):,}명 뺌) -> {folder}")
 
 
 async def run_cold(run: mp.Run, enc_path: Path, enc: me.Settings, http_client=None, sleep=asyncio.sleep) -> dict:
@@ -219,7 +291,9 @@ async def run_cold(run: mp.Run, enc_path: Path, enc: me.Settings, http_client=No
         write_jsonl(cold / RAW_FILE, rows)
         mp.write_atomic(path, json.dumps(meta, ensure_ascii=False, indent=2) + "\n")
     await make_llm(run, cold, meta, rows, prompt, log, http_client, sleep)
-    make_vectors(cold, meta, enc_path.stem, enc, user_emb, log)
+    encoder = LazyEncoder(enc)
+    make_vectors(cold, meta, enc_path.stem, enc, user_emb, log, encoder)
+    make_context_vectors(run, cold, meta, enc_path.stem, enc, user_emb, context, log, encoder)
     return meta
 
 

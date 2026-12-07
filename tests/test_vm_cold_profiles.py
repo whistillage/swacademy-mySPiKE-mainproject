@@ -113,6 +113,20 @@ def test_cold_profiles_and_vectors(st, capsys):
     assert emb["inputs"] == {"llm_profiles.jsonl": mp.file_hash(out(st) / "llm_profiles.jsonl")}
     assert "완료: 대상 2개" in capsys.readouterr().out
 
+    folder = out(st) / "emb" / "simcse-roberta-large"               # the contexts themselves (design 5.6)
+    for name, rows in (("cold_context_embeddings.npz", COLD), ("user_context_embeddings.npz", CONTEXT.items())):
+        with np.load(folder / name) as z:
+            assert z["ids"].tolist() == [i for i, _ in rows]
+            assert np.array_equal(z["embeddings"], np.array([vector(t) for _, t in rows], dtype=np.float32))
+    assert st.model.loads == 2                                          # the users' vectors, then once here
+    context = meta["context_emb"]["simcse-roberta-large"]
+    assert (context["status"], context["config"], context["model"]) == ("done", user_emb["config"], user_emb["model"])
+    assert context["inputs"] == {"cold_context.csv": mp.file_hash(st.domain / "cold_context.csv"),
+                                 "user_context.csv": mp.file_hash(st.domain / "user_context.csv")}
+    assert context["outputs"] == {n: mp.file_hash(folder / n) for n in cp.CONTEXT_NPZ.values()}
+    assert (context["stats"]["cold"]["count"], context["stats"]["user"]["count"],
+            context["stats"]["users_without_context"]) == (2, 3, 0)
+
     loads, requests = st.model.loads, len(st.server.requests)
     assert cold(st) == 0                                 # finished: nothing asked, nothing encoded again
     assert (st.model.loads, len(st.server.requests)) == (loads, requests)
@@ -143,8 +157,25 @@ def test_no_cold_target(st):
     assert cold(st) == 0
     assert (st.model.loads, len(st.server.chat_bodies())) == (loads, before)
     assert (out(st) / "llm_profiles.jsonl").read_text(encoding="utf-8") == ""
-    with np.load(out(st) / "emb" / "simcse-roberta-large" / "cold_embeddings.npz") as z:
-        assert z["ids"].shape == (0,) and z["embeddings"].shape == (0, DIM)
+    for name in ("cold_embeddings.npz", *cp.CONTEXT_NPZ.values()):
+        with np.load(out(st) / "emb" / "simcse-roberta-large" / name) as z:
+            assert z["ids"].shape == (0,) and z["embeddings"].shape == (0, DIM)
+
+
+def test_a_user_without_context_is_left_out(st):
+    write_csv(st.domain / "user_context.csv", ("user_id", "text"), {**CONTEXT, "U2": ""}.items())
+    assert cold(st) == 0
+    with np.load(out(st) / "emb" / "simcse-roberta-large" / "user_context_embeddings.npz") as z:
+        assert z["ids"].tolist() == ["U1", "U3"]
+    meta = json.loads((out(st) / "meta.json").read_text(encoding="utf-8"))
+    assert meta["context_emb"]["simcse-roberta-large"]["stats"]["users_without_context"] == 1
+
+
+def test_user_context_changed_after_a_run(st, capsys):
+    assert cold(st) == 0
+    write_csv(st.domain / "user_context.csv", ("user_id", "text"), {**CONTEXT, "U1": "Market profile: new."}.items())
+    assert cold(st) == 3
+    assert "시장 문맥 벡터가 이미 있지만 지금과 맞지 않습니다" in capsys.readouterr().out
 
 
 def test_same_prompt_and_settings_as_the_user_profiles(st, capsys):
