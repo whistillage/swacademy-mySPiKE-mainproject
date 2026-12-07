@@ -154,3 +154,31 @@ def test_bad_domain_file_name_is_a_config_error(st, capsys):
     assert trial(st, "--n", "1", "--domain-file", "_sample") == 2
     assert "도메인 파일 이름" in capsys.readouterr().out
     assert not (st.domain / "prompt_trial").exists()
+
+
+def test_profile_options_reach_the_trial(st):
+    """vehicle_market rolling design 4.1, 4.2: the trial builds its inputs with the full run's options (newest
+    first, the user window, the user context)."""
+    path = st.domain / "prep" / "v1" / "interactions.jsonl"
+    pairs = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    for k, pair in enumerate(pairs):
+        for j, review in enumerate(pair["reviews"]):
+            review["timestamp"] = 1_700_000_000 + (7 * k + j) * 86400
+    path.write_text("".join(json.dumps(pair) + "\n" for pair in pairs), encoding="utf-8")
+    (st.domain / "user_context.csv").write_text("user_id,text\nU1,ctx 1\nU2,\nU3,ctx 3\n", encoding="utf-8")
+    st.set_config(selection="recent", user_window_days=30, user_context=True, item_review_cap=1)
+    assert trial(st, "--n", "10") == 0                           # every entity
+    r = rows(only_trial(st))
+    assert st.cli("all") == 0
+    for kind in tp.KINDS:
+        raw = {row[f"{kind}_idx"]: row["text"] for row in st.jsonl(f"raw/{kind}_raw_profiles.jsonl")}
+        assert {x["idx"]: x["input"] for x in r if x["kind"] == kind} == raw
+    assert [x["input"].split("\n")[0] for x in r if x["kind"] == "user"] == \
+        ["ctx 1", "User's interacted items are:", "ctx 3"]
+
+
+def test_missing_user_context_is_a_prep_error(st, capsys):
+    st.set_config(user_context=True)
+    assert trial(st, "--n", "1") == 3
+    assert "사용자 문맥 파일이 없습니다" in capsys.readouterr().out
+    assert not (st.domain / "prompt_trial").exists()

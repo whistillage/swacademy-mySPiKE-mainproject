@@ -177,6 +177,7 @@ async def run_trial(trial: Trial, settings: mp.Settings, prompts: dict, prep: mp
     picked = pick_entities(prep.n_items, len(prep.aux_ids), len(prep.user_ids), trial.n, trial.seed)
     links, forward, reverse = mp.aux_edges(prep)
     pairs = mp.user_pairs(prep)
+    contexts = mp.load_user_context(trial.domain_dir / mp.USER_CONTEXT_FILE, prep) if s.user_context else None
 
     def aux_build(a):
         return lambda profiles: (mp.aux_raw_profile(prep, a, links[a], forward[a], reverse[a], profiles, s.seed,
@@ -184,7 +185,8 @@ async def run_trial(trial: Trial, settings: mp.Settings, prompts: dict, prep: mp
 
     def user_build(u):
         return lambda profiles: mp.user_raw_profile(prep, u, pairs[u], profiles, s.seed, s.user_item_cap,
-                                                    s.user_review_mode)
+                                                    s.user_review_mode, s.selection, s.user_window_days,
+                                                    contexts[u] if contexts else "")
 
     by_kind = {"aux": [Entity("aux", a, True, aux_build(a)) for a in picked["aux"]],
                "user": [Entity("user", u, True, user_build(u)) for u in picked["user"]]}
@@ -193,7 +195,8 @@ async def run_trial(trial: Trial, settings: mp.Settings, prompts: dict, prep: mp
         e.build(used)
         e.items = frozenset(used.used)
     needed = set(picked["item"]).union(*(e.items for e in by_kind["aux"] + by_kind["user"]))
-    item_raw = mp.build_item_raw_profiles(prep, s.seed, s.item_review_cap, with_spans=True)
+    item_raw = mp.build_item_raw_profiles(prep, s.seed, s.item_review_cap, with_spans=True, selection=s.selection,
+                                          kg_sentences=s.item_kg_sentences)
     by_kind["item"] = [Entity("item", i, i in picked["item"], text=item_raw[i][0], spans=item_raw[i][1])
                        for i in sorted(needed)]
 

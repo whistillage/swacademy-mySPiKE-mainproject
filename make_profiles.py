@@ -40,7 +40,7 @@ import re
 import subprocess
 import sys
 import time
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 
@@ -65,6 +65,12 @@ CONFIG_KEYS = {
     "aux_item_cap": int,         # max linked items in an aux raw profile (design 5.2)
     "user_item_cap": int,        # max train items in a user raw profile (design 5.4)
     "user_review_mode": str,     # which own reviews of a pair a user raw profile takes (design 5.4)
+    # vehicle_market rolling design 4.1, 4.2, 3.5. Each has a value that keeps the profiles as they were
+    # (OPTION_DEFAULTS); a stage records them only when they differ from it, so older records stay valid
+    "selection": str,            # random (design 4.3) or recent: newest reviews / items first
+    "user_window_days": int,     # a user's items and reviews within this many days of the user's own last review; 0 all
+    "item_kg_sentences": bool,   # false: item raw profiles without the knowledge-graph sentences (ablation)
+    "user_context": bool,        # true: <domain>/user_context.csv's text in front of each user raw profile
     # LLM stages (design chapter 6), served by llama.cpp's llama-server (OpenAI-compatible API)
     "model": str,                # model name in requests and meta.json
     "base_url": str,             # e.g. http://localhost:8080/v1
@@ -81,12 +87,16 @@ CONFIG_KEYS = {
     "retry_top_p": float,        # top_p of content retries. Must leave room to sample: with top_p 0.001 only the
                                  # likeliest token is kept, and the retry repeats the first answer (design 6.5 ③)
 }
-AT_LEAST_0 = ("item_review_cap", "temperature", "transient_retries", "content_retries", "retry_temperature")
+AT_LEAST_0 = ("item_review_cap", "user_window_days", "temperature", "transient_retries", "content_retries",
+              "retry_temperature")
 AT_LEAST_1 = ("aux_item_cap", "user_item_cap",          # an aux / user profile needs an item
               "context_length", "max_tokens", "concurrency")
-# all: every own review of the pair, in list order. Only value for now; other modes such as the latest
-# review would be added here, so the key itself never has to be added later (improvements 4.11).
-USER_REVIEW_MODES = ("all",)
+# all: every own review of the pair, in list order. none: no own reviews (vehicle_market rolling design 3.5,
+# the ablation without reviews). Other modes such as the latest review would be added here, so the key itself
+# never has to be added later (improvements 4.11).
+USER_REVIEW_MODES = ("all", "none")
+SELECTIONS = ("random", "recent")
+OPTION_DEFAULTS = {"selection": "random", "user_window_days": 0, "item_kg_sentences": True, "user_context": False}
 
 METHOD_NAME = re.compile(r"[a-z0-9-]+")   # design 8.1: '_' separates prep version and method
 # vehicle_market rolling design 3.4: --domain-file <name> reads prompts/<name>.json instead of the folder's own
@@ -105,6 +115,10 @@ CLAUDE_CONFIG_KEYS = {
     "aux_item_cap": int,
     "user_item_cap": int,
     "user_review_mode": str,
+    "selection": str,
+    "user_window_days": int,
+    "item_kg_sentences": bool,
+    "user_context": bool,
     "model": str,                # Claude model ID, e.g. claude-haiku-5-5
     "api_key_env": str,          # name of the environment variable holding the API key, never the key
     "workspace_env": str,        # name of the environment variable holding the workspace ID; its value may be
@@ -118,7 +132,7 @@ CLAUDE_CONFIG_KEYS = {
 }
 CLAUDE_THINKING = ("disabled", "adaptive")
 CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
-CLAUDE_AT_LEAST_0 = ("item_review_cap", "transient_retries", "content_retries")
+CLAUDE_AT_LEAST_0 = ("item_review_cap", "user_window_days", "transient_retries", "content_retries")
 CLAUDE_AT_LEAST_1 = ("aux_item_cap", "user_item_cap", "max_tokens", "concurrency")
 
 
@@ -130,6 +144,10 @@ class Settings:
     aux_item_cap: int
     user_item_cap: int
     user_review_mode: str
+    selection: str
+    user_window_days: int
+    item_kg_sentences: bool
+    user_context: bool
     model: str
     api_key_env: str
     max_tokens: int
@@ -227,6 +245,10 @@ def checked_ranges(data: dict, at_least_0, at_least_1):
     if data["user_review_mode"] not in USER_REVIEW_MODES:
         raise ValueError(f"설정 키 user_review_mode의 값은 {', '.join(USER_REVIEW_MODES)} 중 하나여야 합니다: "
                          f"{data['user_review_mode']!r}")
+    if data["selection"] not in SELECTIONS:
+        raise ValueError(f"설정 키 selection의 값은 {', '.join(SELECTIONS)} 중 하나여야 합니다: {data['selection']!r}")
+    if not data["item_kg_sentences"] and data["item_review_cap"] == 0:
+        raise ValueError("item_kg_sentences가 false이고 item_review_cap이 0이면 아이템 원시 프로필이 비습니다")
 
 
 def claude_settings(data: dict) -> Settings:
@@ -330,6 +352,9 @@ class Prep:
     relations: list         # rel_idx -> Relation
     kg: list                # [(head node_idx, rel_idx, tail node_idx)] as in kg.csv
     item_reviews: dict      # item_idx -> [(user_idx, [review text, ...])], train pairs only
+    # (user_idx, item_idx) -> [timestamp or None, ...] of the train pair's reviews, in item_reviews' order
+    # (vehicle_market rolling design 4.1: selection recent, user_window_days)
+    pair_times: dict = field(default_factory=dict)
 
     @property
     def n_items(self) -> int:
@@ -401,7 +426,7 @@ def load_prep(prep_dir: Path) -> Prep:
     except FileNotFoundError:
         raise PrepError(f"prep 파일이 없습니다: {prep_dir / 'train.txt'}") from None
 
-    item_reviews, found = {}, 0
+    item_reviews, pair_times, found = {}, {}, 0
     try:
         with open(prep_dir / "interactions.jsonl", encoding="utf-8") as f:
             for line in f:
@@ -410,6 +435,7 @@ def load_prep(prep_dir: Path) -> Prep:
                 if (u, i) in train:
                     found += 1
                     item_reviews.setdefault(i, []).append((u, [r["text"] for r in row["reviews"]]))
+                    pair_times[(u, i)] = [r.get("timestamp") for r in row["reviews"]]
     except FileNotFoundError:
         raise PrepError(f"prep 파일이 없습니다: {prep_dir / 'interactions.jsonl'}") from None
     if found != len(train):
@@ -419,7 +445,7 @@ def load_prep(prep_dir: Path) -> Prep:
                 item_ids=[r["item_id"] for r in items], item_names=[r["name"] for r in items],
                 aux_ids=[r["aux_id"] for r in auxs], aux_names=[r["name"] for r in auxs],
                 user_ids=[r["user_id"] for r in users],
-                relations=relations, kg=kg, item_reviews=item_reviews)
+                relations=relations, kg=kg, item_reviews=item_reviews, pair_times=pair_times)
 
 
 # ---------------------------------------------------------------- sentences and sampling
@@ -487,6 +513,24 @@ def pick(candidates: list, cap: int, rng: random.Random) -> list:
     return rng.sample(candidates, cap)
 
 
+def times_of(prep: Prep, user: int, item: int, n: int) -> list:
+    """The timestamps of a train pair's n reviews (vehicle_market rolling design 4.1). The newest-first
+    selection and the user window need one for every review."""
+    times = prep.pair_times.get((user, item), [])
+    if not n or len(times) != n or any(isinstance(t, bool) or not isinstance(t, (int, float)) for t in times):
+        raise PrepError(f"user {prep.user_ids[user]}, item {prep.item_ids[item]}: 리뷰 시각(timestamp)이 없어 "
+                        f"최근 순(selection recent)이나 기간(user_window_days)으로 고를 수 없습니다")
+    return times
+
+
+def newest_first(times: list, rng: random.Random) -> list:
+    """Vehicle_market rolling design 4.1: the positions of `times`, newest first. Equal times come in an order
+    shuffled by the entity's own generator (design 4.3), so a tie never favours the IDs that sort first."""
+    order = list(range(len(times)))
+    rng.shuffle(order)
+    return sorted(order, key=lambda k: -times[k])
+
+
 # ---------------------------------------------------------------- item raw profiles
 
 def review_units(prep: Prep, item: int) -> list:
@@ -496,17 +540,35 @@ def review_units(prep: Prep, item: int) -> list:
     return [text for _, texts in pairs for text in texts]
 
 
+def review_unit_times(prep: Prep, item: int) -> list:
+    """The timestamps of review_units(prep, item), in the same order."""
+    pairs = sorted(prep.item_reviews.get(item, []), key=lambda e: prep.user_ids[e[0]])
+    return [t for user, texts in pairs for t in times_of(prep, user, item, len(texts))]
+
+
 REVIEW_HEAD = "Some users say: "
 
 
-def item_raw_parts(prep: Prep, item: int, forward: list, reverse: list, seed: int, review_cap: int) -> tuple:
+def item_raw_parts(prep: Prep, item: int, forward: list, reverse: list, seed: int, review_cap: int,
+                   selection: str = "random", kg_sentences: bool = True) -> tuple:
     """Design 5.1: the sentences (forward, then reverse) and the picked reviews of one item.
     forward: [(rel_idx, tail)] of triples with this item as head (item -> aux, item -> item).
-    reverse: [(head item, rel_idx)] of item -> item triples with this item as tail."""
-    sentences = forward_sentences(prep, item, forward) + reverse_sentences(prep, item, reverse)
+    reverse: [(head item, rel_idx)] of item -> item triples with this item as tail.
+    Vehicle_market rolling design 4.1: selection recent takes the review_cap newest reviews, newest first.
+    3.5: kg_sentences False leaves the sentences out (the ablation without the knowledge graph)."""
+    sentences = []
+    if kg_sentences:
+        sentences = forward_sentences(prep, item, forward) + reverse_sentences(prep, item, reverse)
     rng = entity_rng(seed, "item", prep.item_ids[item])
-    reviews = pick(review_units(prep, item), review_cap, rng)
+    units = review_units(prep, item)
+    if selection == "recent":
+        reviews = [units[k] for k in newest_first(review_unit_times(prep, item), rng)[:review_cap]] if units else []
+    else:
+        reviews = pick(units, review_cap, rng)
     if not sentences and not reviews:
+        if not kg_sentences:
+            raise PrepError(f"item {prep.item_ids[item]}: 지식 그래프 문장을 빼면(item_kg_sentences false) train "
+                            f"리뷰가 없어 프로필을 만들 수 없습니다")
         # every item is in at least one triple (spec required condition 1, preprocessing 5.5)
         raise PrepError(f"item {prep.item_ids[item]}: 트리플도 train 리뷰도 없어 프로필을 만들 수 없습니다")
     return sentences, reviews
@@ -532,12 +594,14 @@ def assemble(sentences: list, reviews: list) -> tuple:
     return text, spans
 
 
-def item_raw_profile(prep: Prep, item: int, forward: list, reverse: list, seed: int, review_cap: int) -> str:
+def item_raw_profile(prep: Prep, item: int, forward: list, reverse: list, seed: int, review_cap: int,
+                     selection: str = "random", kg_sentences: bool = True) -> str:
     """Design 5.1: one item's raw profile text."""
-    return assemble(*item_raw_parts(prep, item, forward, reverse, seed, review_cap))[0]
+    return assemble(*item_raw_parts(prep, item, forward, reverse, seed, review_cap, selection, kg_sentences))[0]
 
 
-def build_item_raw_profiles(prep: Prep, seed: int, review_cap: int, with_spans: bool = False) -> list:
+def build_item_raw_profiles(prep: Prep, seed: int, review_cap: int, with_spans: bool = False,
+                            selection: str = "random", kg_sentences: bool = True) -> list:
     """Item raw profile texts, or (text, review_spans) pairs with with_spans, indexed by item_idx."""
     forward = [[] for _ in range(prep.n_items)]
     reverse = [[] for _ in range(prep.n_items)]
@@ -546,7 +610,7 @@ def build_item_raw_profiles(prep: Prep, seed: int, review_cap: int, with_spans: 
             forward[head].append((rel, tail))
             if prep.is_item(tail):
                 reverse[tail].append((head, rel))
-    profiles = [assemble(*item_raw_parts(prep, i, forward[i], reverse[i], seed, review_cap))
+    profiles = [assemble(*item_raw_parts(prep, i, forward[i], reverse[i], seed, review_cap, selection, kg_sentences))
                 for i in range(prep.n_items)]
     return profiles if with_spans else [text for text, _ in profiles]
 
@@ -630,39 +694,105 @@ def user_pairs(prep: Prep) -> list:
 
 
 def user_reviews(texts: list, mode: str) -> list:
-    """Design 5.4 user_review_mode. all: every own review of the pair, in list order."""
+    """Design 5.4 user_review_mode. all: every own review of the pair, in list order. none: no reviews
+    (vehicle_market rolling design 3.5)."""
     if mode == "all":
         return list(texts)
+    if mode == "none":
+        return []
     raise ValueError(f"user_review_mode {mode!r}는 구현되지 않았습니다")   # load_settings allows only USER_REVIEW_MODES
 
 
-def user_raw_profile(prep: Prep, user: int, pairs: dict, item_profiles: list, seed: int, item_cap: int,
-                     review_mode: str) -> tuple:
-    """Design 5.4: one user's raw profile and its review_spans.
+DAY = 86400   # seconds; user_window_days counts in days of the timestamps (Unix seconds)
 
-    - the head line, then one line per picked train item: "- " + the item's LLM profile (as it is) +
-      " User comments '<r1>', '<r2>'" with the user's own reviews of that pair; no reviews, no comments part
-    - items: the user's train items sorted by item_id; at most item_cap, picked with the user's own
-      generator (design 4.3). No item name and no user ID line (design 5.4)
+
+def user_selection(prep: Prep, user: int, pairs: dict, seed: int, item_cap: int, selection: str = "random",
+                   window_days: int = 0) -> tuple:
+    """Which train items a user raw profile shows, in order, with which own reviews of each.
+    Returns ([(item, [review text, ...])], number of candidate items before the cap).
+
+    - random (design 5.4): the train items sorted by item_id; at most item_cap, picked with the user's own
+      generator (design 4.3); each pair's reviews in list order
+    - window_days > 0 (vehicle_market rolling design 4.1): only reviews within window_days before the user's
+      own last review count, and only items with such a review. The window ends at each user's last review,
+      not at the data's: a user without recent activity (an old quarter user) keeps its last activity
+    - recent (4.1): the items newest first (by their newest review counted); ties in an order shuffled by the
+      user's generator; at most item_cap; each pair's reviews oldest first, so they read as a timeline
     pairs: {item: [own review text, ...]}."""
     candidates = sorted(pairs, key=lambda item: prep.item_ids[item])
     if not candidates:
         # every user keeps train items after the 5-interaction filter and the split (preprocessing 5.3, 6)
         raise PrepError(f"user {prep.user_ids[user]}: train 아이템이 없어 프로필을 만들 수 없습니다")
-    text, spans = USER_HEAD, []
-    for item in pick(candidates, item_cap, entity_rng(seed, "user", prep.user_ids[user])):
+    kept = {item: list(range(len(pairs[item]))) for item in candidates}    # positions of the reviews counted
+    times = {}
+    if selection == "recent" or window_days:
+        times = {item: times_of(prep, user, item, len(pairs[item])) for item in candidates}
+    if window_days:
+        start = max(max(t) for t in times.values()) - window_days * DAY
+        kept = {item: [k for k in kept[item] if times[item][k] > start] for item in candidates}
+        candidates = [item for item in candidates if kept[item]]
+    rng = entity_rng(seed, "user", prep.user_ids[user])
+    if selection == "recent":
+        newest = [max(times[item][k] for k in kept[item]) for item in candidates]
+        picked = [candidates[k] for k in newest_first(newest, rng)[:item_cap]]
+        kept = {item: sorted(kept[item], key=lambda k: times[item][k]) for item in picked}
+    else:
+        picked = pick(candidates, item_cap, rng)
+    return [(item, [pairs[item][k] for k in kept[item]]) for item in picked], len(candidates)
+
+
+def user_raw_profile(prep: Prep, user: int, pairs: dict, item_profiles: list, seed: int, item_cap: int,
+                     review_mode: str, selection: str = "random", window_days: int = 0, context: str = "") -> tuple:
+    """Design 5.4: one user's raw profile and its review_spans.
+
+    - the head line, then one line per item user_selection picks: "- " + the item's LLM profile (as it is) +
+      " User comments '<r1>', '<r2>'" with the user's own reviews of that pair; no reviews, no comments part.
+      No item name and no user ID line (design 5.4)
+    - context (vehicle_market rolling design 4.2): when not empty, its own lines in front of the head line
+    pairs: {item: [own review text, ...]}."""
+    shown, _ = user_selection(prep, user, pairs, seed, item_cap, selection, window_days)
+    text, spans = (context + "\n" if context else "") + USER_HEAD, []
+    for item, texts in shown:
         text += "\n- " + item_profiles[item]
-        reviews = user_reviews(pairs[item], review_mode)
+        reviews = user_reviews(texts, review_mode)
         if reviews:
             text = append_reviews(text + USER_COMMENTS, reviews, spans)
     return text, spans
 
 
-def build_user_raw_profiles(prep: Prep, item_profiles: list, seed: int, item_cap: int, review_mode: str) -> list:
-    """(text, review_spans) of every user, indexed by user_idx."""
+def build_user_raw_profiles(prep: Prep, item_profiles: list, seed: int, item_cap: int, review_mode: str,
+                            selection: str = "random", window_days: int = 0, contexts: list | None = None) -> list:
+    """(text, review_spans) of every user, indexed by user_idx. contexts: load_user_context's texts."""
     pairs = user_pairs(prep)
-    return [user_raw_profile(prep, u, pairs[u], item_profiles, seed, item_cap, review_mode)
+    return [user_raw_profile(prep, u, pairs[u], item_profiles, seed, item_cap, review_mode, selection, window_days,
+                             contexts[u] if contexts else "")
             for u in range(len(prep.user_ids))]
+
+
+USER_CONTEXT_FILE = "user_context.csv"   # vehicle_market rolling design 4.2: <domain>/user_context.csv
+
+
+def load_user_context(path: Path, prep: Prep) -> list:
+    """Vehicle_market rolling design 4.2: user_id,text -> the text by user_idx, put in front of the user raw
+    profile. Every prep user needs a row (an empty text puts nothing in front); rows of users the prep left
+    out are not used. Raises PrepError."""
+    try:
+        with open(path, encoding="utf-8", newline="") as f:
+            reader = csv.DictReader(f)
+            if reader.fieldnames != ["user_id", "text"]:
+                raise PrepError(f"{path.name}의 헤더는 user_id,text여야 합니다: {reader.fieldnames}")
+            texts = {}
+            for row in reader:
+                if row["user_id"] in texts:
+                    raise PrepError(f"{path.name}에 같은 user_id가 두 번 있습니다: {row['user_id']}")
+                texts[row["user_id"]] = row["text"]
+    except FileNotFoundError:
+        raise PrepError(f"사용자 문맥 파일이 없습니다 (user_context true): {path}") from None
+    missing = [u for u in prep.user_ids if u not in texts]
+    if missing:
+        raise PrepError(f"{path.name}에 없는 사용자 {len(missing):,}명: {', '.join(missing[:5])}"
+                        + (" ..." if len(missing) > 5 else ""))
+    return [texts[u] for u in prep.user_ids]
 
 
 # ---------------------------------------------------------------- LLM server: client, token count, pre-check
@@ -1083,11 +1213,11 @@ LLM_CONFIG_KEYS = ("seed", "model", "context_length", "enable_thinking", "temper
 # also keeps a stage recorded before retry_top_p existed valid, as long as it never needed a retry.
 RETRY_KEYS = ("content_retries", "retry_temperature", "retry_top_p")
 STAGE_CONFIG_KEYS = {
-    "item_raw": ("seed", "item_review_cap"),
+    "item_raw": ("seed", "item_review_cap", "selection", "item_kg_sentences"),
     "item_llm": LLM_CONFIG_KEYS,
     "aux_raw": ("seed", "aux_item_cap"),
     "aux_llm": LLM_CONFIG_KEYS,
-    "user_raw": ("seed", "user_item_cap", "user_review_mode"),
+    "user_raw": ("seed", "user_item_cap", "user_review_mode", "selection", "user_window_days", "user_context"),
     "user_llm": LLM_CONFIG_KEYS,
 }
 # Design 6.7: the Claude API keys that change what the model writes. api_key_env, workspace_env, concurrency
@@ -1096,10 +1226,11 @@ CLAUDE_LLM_CONFIG_KEYS = ("backend", "model", "thinking", "effort", "max_tokens"
 
 
 def stage_config(stage: str, settings: Settings) -> dict:
-    """The config values a stage depends on, recorded and compared (design chapter 10)."""
+    """The config values a stage depends on, recorded and compared (design chapter 10). A key of
+    OPTION_DEFAULTS at its default is left out, as in the records made before the key existed."""
     keys = CLAUDE_LLM_CONFIG_KEYS if settings.claude and stage in LLM_STAGES else STAGE_CONFIG_KEYS[stage]
     values = settings.as_dict()
-    return {k: values[k] for k in keys}
+    return {k: values[k] for k in keys if not (k in OPTION_DEFAULTS and values[k] == OPTION_DEFAULTS[k])}
 
 ITEM_RAW_INPUTS = ("item_list.csv", "aux_list.csv", "user_list.csv", "relation_list.csv", "kg.csv",
                    "train.txt", "interactions.jsonl")
@@ -1217,8 +1348,9 @@ def stage_differences(record: dict, config: dict, inputs=None, prompt=None, retr
     if not retried:
         keys -= set(RETRY_KEYS)
     for key in sorted(keys):
-        if record.get("config", {}).get(key) != config.get(key):
-            problems.append(f"설정 {key}: 기록 {record.get('config', {}).get(key)!r}, 지금 {config.get(key)!r}")
+        recorded, now_ = (c.get(key, OPTION_DEFAULTS.get(key)) for c in (record.get("config", {}), config))
+        if recorded != now_:
+            problems.append(f"설정 {key}: 기록 {recorded!r}, 지금 {now_!r}")
     for name in sorted(set(inputs or {}) | (set(record.get("inputs", {})) if inputs is not None else set())):
         if record.get("inputs", {}).get(name) != inputs.get(name):
             problems.append(f"입력 파일 {name}의 해시가 다릅니다")
@@ -1271,7 +1403,9 @@ def run_item_raw(run: "Run"):
     log(f"시작: {run.prep_dir} -> {output}")
 
     prep = load_prep(run.prep_dir)
-    profiles = build_item_raw_profiles(prep, run.settings.seed, run.settings.item_review_cap, with_spans=True)
+    s = run.settings
+    profiles = build_item_raw_profiles(prep, s.seed, s.item_review_cap, with_spans=True, selection=s.selection,
+                                       kg_sentences=s.item_kg_sentences)
     write_atomic(output, "".join(
         json.dumps({"item_idx": i, "item_id": prep.item_ids[i], "text": t, "review_spans": spans},
                    ensure_ascii=False) + "\n"
@@ -1323,11 +1457,13 @@ def aux_raw_stats(links: list, forward: list, reverse: list, texts: list, item_c
     }
 
 
-def run_raw_from_item_llm(run: "Run", stage: str, output_file: Path, prep_inputs: tuple, build, domain_file=None):
+def run_raw_from_item_llm(run: "Run", stage: str, output_file: Path, prep_inputs: tuple, build, domain_file=None,
+                          domain_inputs: tuple = ()):
     """aux_raw / user_raw: prep + llm/item_llm_profiles.jsonl -> one raw profile file, recorded in meta.json.
     item_llm must be done (design 3, completeness rule). build(prep, item_profiles) returns the file's
     lines (dicts), the stats and the finish message. domain_file: the domain file values the stage uses
-    that are not at their defaults (aux_raw, generalization design 4.1); recorded only when not empty."""
+    that are not at their defaults (aux_raw, generalization design 4.1); recorded only when not empty.
+    domain_inputs: files of the domain folder the stage also reads (user_raw: user_context.csv)."""
     output = run.out_dir / output_file
     log = Log(run.out_dir / "profile.log", stage)
     meta = open_meta(run)
@@ -1336,6 +1472,10 @@ def run_raw_from_item_llm(run: "Run", stage: str, output_file: Path, prep_inputs
     config = stage_config(stage, run.settings)
     inputs = {f"prep/{run.prep_version}/{name}": file_hash(run.prep_dir / name) for name in prep_inputs}
     inputs[ITEM_LLM_FILE.as_posix()] = item_llm_hash
+    for name in domain_inputs:
+        if not (run.domain_dir / name).is_file():
+            raise PrepError(f"도메인 폴더에 {name}이 없습니다: {run.domain_dir / name}")
+        inputs[name] = file_hash(run.domain_dir / name)
 
     if output.exists():
         check_finished_stage(stage, meta["stages"].get(stage), config, inputs, output, domain_file=domain_file)
@@ -1378,32 +1518,44 @@ def run_aux_raw(run: "Run"):
     run_raw_from_item_llm(run, "aux_raw", AUX_RAW_FILE, AUX_RAW_INPUTS, build, domain_file)
 
 
-def user_raw_stats(pairs: list, profiles: list, item_cap: int) -> dict:
-    """Design 8.5: how many train items each user has (before the cap), how many were sampled, reviews used."""
-    sizes = [len(p) for p in pairs]
-    return {
+def user_raw_stats(sizes: list, profiles: list, item_cap: int, contexts: list | None = None) -> dict:
+    """Design 8.5: how many candidate items each user has before the cap (its train items; with
+    user_window_days those within the window), how many were capped, reviews used; with user_context, how many
+    users have a context text."""
+    stats = {
         "items_per_user": percentiles(sizes),
         "users_sampled": sum(n > item_cap for n in sizes),
         "items_used": sum(min(n, item_cap) for n in sizes),
         "reviews_used": sum(len(spans) for _, spans in profiles),
         "words": percentiles([len(text.split()) for text, _ in profiles]),
     }
+    if contexts is not None:
+        stats["users_with_context"] = sum(1 for c in contexts if c)
+    return stats
 
 
 def run_user_raw(run: "Run"):
-    """Stage user_raw: prep + llm/item_llm_profiles.jsonl -> raw/user_raw_profiles.jsonl (design 5.4)."""
+    """Stage user_raw: prep + llm/item_llm_profiles.jsonl (+ user_context.csv) -> raw/user_raw_profiles.jsonl
+    (design 5.4, vehicle_market rolling design 4.1, 4.2)."""
+    s = run.settings
+
     def build(prep: Prep, item_profiles: list):
         pairs = user_pairs(prep)
-        s = run.settings
-        profiles = [user_raw_profile(prep, u, pairs[u], item_profiles, s.seed, s.user_item_cap, s.user_review_mode)
-                    for u in range(len(prep.user_ids))]
-        stats = user_raw_stats(pairs, profiles, s.user_item_cap)
+        contexts = load_user_context(run.domain_dir / USER_CONTEXT_FILE, prep) if s.user_context else None
+        profiles = build_user_raw_profiles(prep, item_profiles, s.seed, s.user_item_cap, s.user_review_mode,
+                                           s.selection, s.user_window_days, contexts)
+        sizes = [user_selection(prep, u, pairs[u], s.seed, s.user_item_cap, s.selection, s.user_window_days)[1]
+                 for u in range(len(prep.user_ids))]
+        stats = user_raw_stats(sizes, profiles, s.user_item_cap, contexts)
         rows = [{"user_idx": u, "user_id": prep.user_ids[u], "text": text, "review_spans": spans}
                 for u, (text, spans) in enumerate(profiles)]
-        return rows, stats, (f"완료: {len(rows):,}개, train 아이템이 {s.user_item_cap}개를 넘어 무작위로 고른 사용자 "
+        how = "무작위로 고른" if s.selection == "random" else "최근 것만 남긴"
+        within = f" (최근 {s.user_window_days}일 안)" if s.user_window_days else ""
+        return rows, stats, (f"완료: {len(rows):,}개, train 아이템이{within} {s.user_item_cap}개를 넘어 {how} 사용자 "
                              f"{stats['users_sampled']:,}명, 단어 수 중앙값 {stats['words']['median']:,} / "
                              f"최대 {stats['words']['max']:,}")
-    run_raw_from_item_llm(run, "user_raw", USER_RAW_FILE, USER_RAW_INPUTS, build)
+    run_raw_from_item_llm(run, "user_raw", USER_RAW_FILE, USER_RAW_INPUTS, build,
+                          domain_inputs=(USER_CONTEXT_FILE,) if s.user_context else ())
 
 
 STAGE_RUNNERS["aux_raw"] = run_aux_raw

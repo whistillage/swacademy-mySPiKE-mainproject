@@ -14,6 +14,7 @@ from dataset_fixtures import write_raw
 
 ROOT = Path(__file__).resolve().parent.parent
 GOOD = {"seed": 2020, "item_review_cap": 5, "aux_item_cap": 5, "user_item_cap": 5, "user_review_mode": "all",
+        "selection": "random", "user_window_days": 0, "item_kg_sentences": True, "user_context": False,
         "model": "Qwen3-4B", "base_url": "http://localhost:8080/v1", "api_key_env": "LLAMA_API_KEY", "context_length": 8192,
         "enable_thinking": False, "temperature": 0.0, "top_p": 0.001, "max_tokens": 512, "concurrency": 4,
         "transient_retries": 5, "content_retries": 2, "retry_temperature": 0.7, "retry_top_p": 0.8}
@@ -54,9 +55,15 @@ def test_settings_as_dict_keeps_key_order():
     ({**GOOD, "aux_item_cap": 0}, "1 이상"),
     ({**GOOD, "user_item_cap": 0}, "1 이상"),
     ({**GOOD, "user_item_cap": True}, "int"),
-    ({**GOOD, "user_review_mode": "latest"}, "all 중 하나"),
-    ({**GOOD, "user_review_mode": ""}, "all 중 하나"),
+    ({**GOOD, "user_review_mode": "latest"}, "all, none 중 하나"),
+    ({**GOOD, "user_review_mode": ""}, "all, none 중 하나"),
     ({**GOOD, "user_review_mode": 1}, "str"),
+    ({**GOOD, "selection": "newest"}, "random, recent 중 하나"),
+    ({**GOOD, "user_window_days": -1}, "0 이상"),
+    ({**GOOD, "user_window_days": 365.0}, "int"),
+    ({**GOOD, "item_kg_sentences": "false"}, "bool"),
+    ({**GOOD, "user_context": 1}, "bool"),
+    ({**GOOD, "item_kg_sentences": False, "item_review_cap": 0}, "아이템 원시 프로필이 비습니다"),
     ({**GOOD, "temperature": "0"}, "float"),
     ({**GOOD, "top_p": True}, "float"),
     ({**GOOD, "enable_thinking": 0}, "bool"),
@@ -1309,3 +1316,208 @@ def test_main_takes_the_domain_file_option(recorded_stages, tmp_path):
     assert mp.main(argv) == 2                                                  # toy.json is gone
     assert mp.main(argv + ["--domain-file", "shared"]) == 0
     assert called == list(mp.ALL_STAGES)
+
+
+# ---------------------------------------------------------------- vehicle_market rolling options (design 3.5, 4.1, 4.2)
+
+T0 = 1_700_000_000
+TIMED = [("U1", "I1", "u1 i1 old", 10), ("U1", "I3", "u1 i3 a", 300), ("U1", "I3", "u1 i3 b", 390),
+         ("U1", "I1", "u1 i1 new", 395), ("U1", "I2", "u1 i2", 400),
+         ("U2", "I1", "u2 i1", 100), ("U2", "I2", "u2 i2", 100), ("U2", "I4", "u2 i4", 50),
+         ("U3", "I2", "u3 i2", 20), ("U3", "I3", "u3 i3", 30), ("U3", "I4", "u3 i4", 40)]   # (user, item, review, day)
+P = ["P1", "P2", "P3", "P4"]                                                       # item LLM profiles
+
+
+def day(n: int) -> int:
+    return T0 + n * mp.DAY
+
+
+@pytest.fixture
+def timed_prep(tmp_path) -> Path:
+    """TOY_RAW's items and graph with timed reviews; no split, so every pair is a train pair."""
+    domain = tmp_path / "timed"
+    write_raw(domain / "raw", {**TOY_RAW, "interactions.jsonl": [
+        {"user_id": u, "item_id": i, "review": r, "timestamp": day(d)} for u, i, r, d in TIMED]})
+    pp.preprocess(pp.Config(domain_dir=domain, version="v1", split=None, user_min_interactions=1))
+    return domain / "prep" / "v1"
+
+
+def test_repo_vm_configs_load():
+    base = mp.load_settings(ROOT / "configs" / "profile" / "claude-haiku-5-5.json")
+    assert (base.selection, base.user_window_days, base.item_kg_sentences, base.user_context) == ("random", 0, True, False)
+    recent = mp.load_settings(ROOT / "configs" / "profile" / "vm-recent.json")
+    assert recent == replace(base, user_item_cap=500, selection="recent", user_window_days=365, user_context=True)
+    assert mp.load_settings(ROOT / "configs" / "profile" / "vm-norev.json") == \
+        replace(recent, item_review_cap=0, user_review_mode="none")
+    assert mp.load_settings(ROOT / "configs" / "profile" / "vm-nokg.json") == replace(recent, item_kg_sentences=False)
+
+
+def test_load_prep_keeps_review_times(timed_prep, toy_prep):
+    p = mp.load_prep(timed_prep)
+    assert p.pair_times[(0, 0)] == [day(10), day(395)]          # U1-I1: two rows merged, in input order
+    assert p.pair_times[(2, 3)] == [day(40)]
+    assert set(map(tuple, mp.load_prep(toy_prep).pair_times.values())) == {(None,), (None, None)}   # no timestamps
+
+
+def test_newest_first_breaks_ties_with_the_entity_generator():
+    times = [5, 9, 5, 7, 5]
+    order = mp.newest_first(times, mp.entity_rng(2020, "item", "X"))
+    assert order[:2] == [1, 3] and sorted(order[2:]) == [0, 2, 4]
+    assert order == mp.newest_first(times, mp.entity_rng(2020, "item", "X"))          # the same every time
+    ties = {tuple(mp.newest_first([1] * 6, mp.entity_rng(2020, "item", f"I{k}"))) for k in range(20)}
+    assert len(ties) > 1                                                               # not always the input order
+
+
+def test_item_raw_recent_takes_the_newest_reviews(timed_prep):
+    p = mp.load_prep(timed_prep)
+    recent = mp.build_item_raw_profiles(p, 2020, 2, selection="recent")
+    assert [t.split("Some users say: ")[1] for t in recent] == [
+        "'u1 i1 new', 'u2 i1'", "'u1 i2', 'u2 i2'", "'u1 i3 b', 'u1 i3 a'", "'u2 i4', 'u3 i4'"]
+    random_ = mp.build_item_raw_profiles(p, 2020, 2)
+    assert [t.split(" Some users say")[0] for t in recent] == [t.split(" Some users say")[0] for t in random_]
+    assert mp.build_item_raw_profiles(p, 2020, 0, selection="recent") == mp.build_item_raw_profiles(p, 2020, 0)
+
+
+def test_item_raw_without_kg_sentences(timed_prep, toy_prep):
+    p = mp.load_prep(timed_prep)
+    texts = mp.build_item_raw_profiles(p, 2020, 2, selection="recent", kg_sentences=False)
+    assert texts[0] == "Some users say: 'u1 i1 new', 'u2 i1'" and all(t.startswith("Some users say: ") for t in texts)
+    with pytest.raises(mp.PrepError, match="item_kg_sentences false"):     # toy I1 has no train review
+        mp.build_item_raw_profiles(mp.load_prep(toy_prep), 2020, 5, kg_sentences=False)
+
+
+def test_recent_and_window_need_timestamps(toy_prep):
+    p = mp.load_prep(toy_prep)
+    with pytest.raises(mp.PrepError, match="timestamp"):
+        mp.build_item_raw_profiles(p, 2020, 5, selection="recent")
+    pairs = mp.user_pairs(p)
+    for options in ({"selection": "recent"}, {"window_days": 30}):
+        with pytest.raises(mp.PrepError, match="timestamp"):
+            mp.user_raw_profile(p, 0, pairs[0], P, 2020, 5, "all", **options)
+    assert mp.user_raw_profile(p, 0, pairs[0], P, 2020, 5, "all")[0].startswith("User's interacted items are:")
+
+
+def test_user_raw_recent_newest_items_first_reviews_as_a_timeline(timed_prep):
+    p = mp.load_prep(timed_prep)
+    pairs = mp.user_pairs(p)
+    text, spans = mp.user_raw_profile(p, 0, pairs[0], P, 2020, 5, "all", selection="recent")
+    assert text == ("User's interacted items are:\n- P2 User comments 'u1 i2'"
+                    "\n- P1 User comments 'u1 i1 old', 'u1 i1 new'\n- P3 User comments 'u1 i3 a', 'u1 i3 b'")
+    assert [text[s:e] for s, e in spans] == ["u1 i2", "u1 i1 old", "u1 i1 new", "u1 i3 a", "u1 i3 b"]
+    text, _ = mp.user_raw_profile(p, 0, pairs[0], P, 2020, 2, "all", selection="recent")
+    assert [line.split()[1] for line in text.splitlines()[1:]] == ["P2", "P1"]       # the cap keeps the newest
+
+
+def test_user_window_ends_at_the_users_own_last_review(timed_prep):
+    p = mp.load_prep(timed_prep)
+    pairs = mp.user_pairs(p)
+
+    def shown(user, window, selection="recent"):
+        return mp.user_raw_profile(p, user, pairs[user], P, 2020, 5, "all", selection=selection, window_days=window)[0]
+
+    # U1's last review is on day 400: 30 days keep the reviews after day 370 and the items that have one
+    assert shown(0, 30) == ("User's interacted items are:\n- P2 User comments 'u1 i2'"
+                            "\n- P1 User comments 'u1 i1 new'\n- P3 User comments 'u1 i3 b'")
+    assert shown(0, 10).splitlines()[1:] == ["- P2 User comments 'u1 i2'", "- P1 User comments 'u1 i1 new'"]  # day 390 out
+    # U3's last review is on day 40: its own window keeps it all, though U1 is active much later
+    assert shown(2, 30) == ("User's interacted items are:\n- P4 User comments 'u3 i4'"
+                            "\n- P3 User comments 'u3 i3'\n- P2 User comments 'u3 i2'")
+    # random selection with a window: the items within it, item_id order under the cap
+    assert shown(0, 30, "random") == ("User's interacted items are:\n- P1 User comments 'u1 i1 new'"
+                                      "\n- P2 User comments 'u1 i2'\n- P3 User comments 'u1 i3 b'")
+    assert mp.user_selection(p, 0, pairs[0], 2020, 5, "recent", 10)[1] == 2               # candidates in the window
+
+
+def test_user_review_mode_none(timed_prep):
+    p = mp.load_prep(timed_prep)
+    text, spans = mp.user_raw_profile(p, 0, mp.user_pairs(p)[0], P, 2020, 5, "none", selection="recent")
+    assert (text, spans) == ("User's interacted items are:\n- P2\n- P1\n- P3", [])
+
+
+def test_user_context_goes_in_front(timed_prep):
+    p = mp.load_prep(timed_prep)
+    pairs = mp.user_pairs(p)
+    ctx = "Market profile: X.\nMarket signals by quarter:\n- 2024Q1: up"
+    text, spans = mp.user_raw_profile(p, 1, pairs[1], P, 2020, 5, "all", context=ctx)
+    assert text == ctx + "\n" + mp.user_raw_profile(p, 1, pairs[1], P, 2020, 5, "all")[0]
+    assert [text[s:e] for s, e in spans] == ["u2 i1", "u2 i2", "u2 i4"]             # the spans still hit the reviews
+    assert mp.drop_reviews(text, spans) == ctx + "\nUser's interacted items are:\n- P1\n- P2\n- P4"
+
+
+def write_context(domain: Path, text: str) -> Path:
+    path = domain / "user_context.csv"
+    path.write_text(text, encoding="utf-8", newline="")
+    return path
+
+
+def test_load_user_context(timed_prep):
+    path = write_context(timed_prep.parent.parent, 'user_id,text\nU3,"line 1\nline 2"\nU9,unused\nU1,c1\nU2,\n')
+    assert mp.load_user_context(path, mp.load_prep(timed_prep)) == ["c1", "", "line 1\nline 2"]
+
+
+@pytest.mark.parametrize("content, message", [
+    ("user_id,text\nU1,a\nU2,b\n", "없는 사용자 1명: U3"),
+    ("user_id,text\nU1,a\nU2,b\nU3,c\nU1,d\n", "두 번"),
+    ("user,text\nU1,a\n", "헤더"),
+])
+def test_bad_user_context(timed_prep, content, message):
+    path = write_context(timed_prep.parent.parent, content)
+    with pytest.raises(mp.PrepError, match=message):
+        mp.load_user_context(path, mp.load_prep(timed_prep))
+    with pytest.raises(mp.PrepError, match="사용자 문맥 파일이 없습니다"):
+        mp.load_user_context(path.with_name("nope.csv"), mp.load_prep(timed_prep))
+
+
+def test_option_keys_are_recorded_only_away_from_their_defaults():
+    s = mp.Settings(**GOOD)
+    assert mp.stage_config("item_raw", s) == {"seed": 2020, "item_review_cap": 5}
+    assert mp.stage_config("user_raw", s) == {"seed": 2020, "user_item_cap": 5, "user_review_mode": "all"}
+    r = replace(s, selection="recent", user_window_days=365, item_kg_sentences=False, user_context=True)
+    assert mp.stage_config("item_raw", r) == {"seed": 2020, "item_review_cap": 5, "selection": "recent",
+                                              "item_kg_sentences": False}
+    assert mp.stage_config("user_raw", r) == {"seed": 2020, "user_item_cap": 5, "user_review_mode": "all",
+                                              "selection": "recent", "user_window_days": 365, "user_context": True}
+
+
+def test_stage_differences_read_a_missing_option_as_its_default():
+    old = {"config": {"seed": 2020, "item_review_cap": 5}}                  # recorded before the keys existed
+    assert mp.stage_differences(old, {"seed": 2020, "item_review_cap": 5}) == []
+    assert mp.stage_differences(old, {"seed": 2020, "item_review_cap": 5, "selection": "recent"}) == \
+        ["설정 selection: 기록 'random', 지금 'recent'"]
+    new = {"config": {"seed": 2020, "item_review_cap": 5, "item_kg_sentences": False}}
+    assert mp.stage_differences(new, {"seed": 2020, "item_review_cap": 5}) == \
+        ["설정 item_kg_sentences: 기록 False, 지금 True"]
+
+
+def test_recent_stages_record_the_options_and_the_context_file(timed_prep, tmp_path, capsys):
+    domain = timed_prep.parent.parent
+    config = write_config(tmp_path / "configs" / "vm-recent.json",
+                          {**GOOD, "item_review_cap": 2, "selection": "recent", "user_window_days": 30,
+                           "user_context": True})
+    out = domain / "profile" / "v1_vm-recent"
+    assert run_cli(domain, config) == 0
+    expected = mp.build_item_raw_profiles(mp.load_prep(timed_prep), 2020, 2, selection="recent")
+    lines = (out / "raw" / "item_raw_profiles.jsonl").read_text(encoding="utf-8").splitlines()
+    assert [json.loads(line)["text"] for line in lines] == expected
+    assert read_meta(out)["stages"]["item_raw"]["config"] == {"seed": 2020, "item_review_cap": 2, "selection": "recent"}
+
+    fake_item_llm(out)
+    capsys.readouterr()
+    assert run_cli(domain, config, "user_raw") == 3                          # no user_context.csv yet
+    assert "user_context.csv이 없습니다" in capsys.readouterr().out
+    write_context(domain, "user_id,text\nU1,ctx one\nU2,\nU3,ctx three\n")
+    assert run_cli(domain, config, "user_raw") == 0
+    rec = read_meta(out)["stages"]["user_raw"]
+    assert rec["config"] == {"seed": 2020, "user_item_cap": 5, "user_review_mode": "all", "selection": "recent",
+                             "user_window_days": 30, "user_context": True}
+    assert rec["inputs"]["user_context.csv"] == mp.file_hash(domain / "user_context.csv")
+    assert rec["stats"]["users_with_context"] == 2
+    assert rec["stats"]["items_per_user"] == mp.percentiles([3, 2, 3])        # U2's day-50 item is outside
+    assert rec["stats"]["items_used"] == 8
+    texts = [row["text"] for row in user_rows(out)]
+    assert texts[0].startswith("ctx one\nUser's interacted items are:\n- ") and texts[1].startswith("User's interacted")
+
+    write_context(domain, "user_id,text\nU1,ctx changed\nU2,\nU3,ctx three\n")
+    capsys.readouterr()
+    assert run_cli(domain, config, "user_raw") == 3                          # the finished stage no longer matches
+    assert "입력 파일 user_context.csv의 해시가 다릅니다" in capsys.readouterr().out
