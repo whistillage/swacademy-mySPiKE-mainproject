@@ -1,8 +1,10 @@
 """Run one experiment of the vehicle_market rolling evaluation end to end (design 2.1 - 2.3, 3.5, 4.4 - 4.6, 5.2 - 5.8).
 
-    python tools/vm_rolling_run.py run <experiment> --train-config configs/train/<base>.json [--device cuda]
+    python tools/vm_rolling_run.py run <experiment> --train-config configs/train/vm-rolling.json [--device cuda]
                                    [--quarters 2025Q4,2026Q1] [--no-score]
     python tools/vm_rolling_run.py prepare <variant> <cut> [--profile-config configs/profile/vm-recent.json]
+    python tools/vm_rolling_run.py trial [--train-config configs/train/spike.json]
+                                         [--small-config configs/train/spike-small.json] [--device cuda]
 
 Experiments (design 3.5, 5.8, ch. 6): the folders of runs 1 and 2, the profile config, the train keys on top of
 the base config, the cold-start method of the collected file:
@@ -36,7 +38,14 @@ epochs), written to <results>/<experiment>/configs/<experiment>-r1-<history>.jso
 <experiment>-r2-<history>-e<E>.json. A finished run with the same config, inputs and candidates file is reused.
 <results>/<experiment>/rolling_run.json records each quarter's runs, valid scores, the history picked and E.
 
-prepare: step 1 for one folder (the hyperparameter trial, design 5.1, reads the main folder of cut 2025Q3).
+prepare: step 1 for one folder.
+
+trial: the train settings trial (design 5.1). Run 1 of the first cut (the main folder of cut 2025Q3, all quarters,
+validated on its 2025Q3 candidates) with 7 settings: the train config with batch size 1024 / 256 / 128 x learning
+rate 1e-4 / 1e-3, and the small-data config. Configs in <results>/trial/configs/trial-b<batch>-lr<lr>.json and
+trial-small.json, the valid scores in <results>/trial/rolling_run.json; the highest valid Recall@10 wins (equal:
+the earlier). The winner becomes the base config of every experiment: configs/train/vm-rolling.json, the train
+config with batch size 128 and learning rate 1e-3 (valid Recall@10 0.2550 of 7 settings, 2026-12-08).
 
 The LLM stages call the Claude API: ANTHROPIC_API_KEY (~/.config/anthropic/env) must be set.
 Exit codes: 0 done, 2 config error, 3 tracking error; otherwise the exit code of the step that stopped, which the
@@ -67,6 +76,7 @@ import vm_scores as vs  # noqa: E402
 SRC = ROOT / "data" / "vehicle_market_v2"
 RESULTS = ROOT / "data" / "vehicle_market_v2_rolling"
 PROFILE_CONFIGS = ROOT / "configs" / "profile"
+TRAIN_CONFIGS = ROOT / "configs" / "train"
 ENCODER = ROOT / "configs" / "embedding" / "simcse-roberta-large.json"
 EVAL_PYTHON = Path.home() / "venvs" / "vm_eval" / "bin" / "python"
 DOMAIN_FILE = "vehicle_market_v2"
@@ -104,6 +114,10 @@ EXPERIMENTS = {e.name: e for e in (
     Experiment("ops", "vm-recent", {}, "text", "main", "ops", quarters=(OPS_QUARTER,), score=False,
                out_file="recommendations.csv"),
 )}
+# the train settings trial (design 5.1): run 1 of the first cut, all quarters, on the main folder
+TRIAL = Experiment("trial", "vm-recent", {}, "text", "main", "main", quarters=(), future_check=True, score=False)
+TRIAL_CUT = "2025Q3"
+TRIAL_GRID = [(b, lr) for b in (1024, 256, 128) for lr in (1e-4, 1e-3)]   # batch size x learning rate
 
 
 class StepFailed(Exception):
@@ -306,12 +320,17 @@ def write_record(ctx: Context, exp: Experiment, record: dict):
     mp.write_atomic(folder / RECORD, json.dumps(record, ensure_ascii=False, indent=2) + "\n")
 
 
-def run_experiment(ctx: Context, exp: Experiment, base_path: Path, quarters: tuple = None, score: bool = True) -> dict:
+def load_base(path: Path) -> dict:
     import train as tr
-    base = tr.load_config(base_path)
+    base = tr.load_config(path)
     if base["topk"][0] != VALID_K:
         raise ValueError(f"기본 학습 설정의 topk 첫 값이 {VALID_K}이어야 합니다 (검증 Recall@{VALID_K}, 설계 2.4절): "
-                         f"{base['topk']}")
+                         f"{path} {base['topk']}")
+    return base
+
+
+def run_experiment(ctx: Context, exp: Experiment, base_path: Path, quarters: tuple = None, score: bool = True) -> dict:
+    base = load_base(base_path)
     quarters = quarters or exp.quarters
     if not set(quarters) <= set(exp.quarters):
         raise ValueError(f"{exp.name}의 분기는 {', '.join(exp.quarters)}입니다: {', '.join(quarters)}")
@@ -349,6 +368,45 @@ def run_experiment(ctx: Context, exp: Experiment, base_path: Path, quarters: tup
     return record
 
 
+# ---------------------------------------------------------------- the train settings trial (design 5.1)
+
+def lr_name(lr: float) -> str:
+    return f"{lr:.0e}".replace("e-0", "e-")                   # 0.0001 -> 1e-4
+
+
+def run_trial(ctx: Context, base_path: Path, small_path: Path) -> dict:
+    """Run 1 of the first cut (the main folder of cut 2025Q3, all quarters, validated on 2025Q3) with each setting
+    of design 5.1: the base config with each batch size x learning rate of TRIAL_GRID, and the small-data config.
+    The highest valid Recall@10 wins (equal: the earlier in this order)."""
+    base, small = load_base(base_path), load_base(small_path)
+    folder = prepare(ctx, TRIAL.run1_variant, TRIAL_CUT, TRIAL.profile, TRIAL.future_check)
+    candidates = candidates_file(folder, TRIAL_CUT)
+    settings = [(f"trial-b{b}-lr{lr_name(lr)}", base_path, base, {"batch_size": b, "lr": lr}) for b, lr in TRIAL_GRID]
+    settings.append(("trial-small", small_path, small, {}))
+    record = {"experiment": TRIAL.name, "folder": str(folder), "candidates": str(candidates),
+              "profile_config": TRIAL.profile, "encoder": ctx.embedding, "device": ctx.device,
+              "valid_metric": f"recall@{VALID_K}", "settings": []}
+    for name, path, cfg, keys in settings:
+        config = derived_config(ctx, TRIAL, cfg, name, {**keys, "valid": "candidates", "history_days": 0})
+        run = train_once(ctx, folder, TRIAL.profile, config, candidates)
+        m = run_record(run)
+        record["settings"].append({
+            "config": config.name, "from": {"file": str(path), "sha256": mp.file_hash(path)}, "keys": keys,
+            "batch_size": m["config"]["batch_size"], "lr": m["config"]["lr"], "mae_msize": m["config"]["mae_msize"],
+            "valid": m["valid"], "best_epoch": m["best_epoch"], "epochs_run": m["epochs_run"],
+            "started": m["started"], "finished": m["finished"], "run": str(run)})
+        write_record(ctx, TRIAL, record)
+    metric = f"recall@{VALID_K}"
+    best = max(record["settings"], key=lambda s: s["valid"][metric])
+    record["best"] = best["config"]
+    write_record(ctx, TRIAL, record)
+    for s in record["settings"]:
+        ctx.log(f"{'*' if s is best else ' '} {s['config']:<22} 배치 {s['batch_size']:>4}, 학습률 {lr_name(s['lr'])}, "
+                f"mae_msize {s['mae_msize']:>3}: 검증 {metric} {s['valid'][metric]:.4f}, 최고 epoch {s['best_epoch']} "
+                f"/ {s['epochs_run']}")
+    return record
+
+
 # ---------------------------------------------------------------- driver
 
 def parse_args(argv=None) -> argparse.Namespace:
@@ -365,6 +423,12 @@ def parse_args(argv=None) -> argparse.Namespace:
     q.add_argument("variant", choices=rd.VARIANTS)
     q.add_argument("cut", help="e.g. 2025Q3")
     q.add_argument("--profile-config", type=Path, default=PROFILE_CONFIGS / "vm-recent.json")
+    t = sub.add_parser("trial", help="the train settings trial (design 5.1)")
+    t.add_argument("--train-config", type=Path, default=TRAIN_CONFIGS / "spike.json",
+                   help="the config the grid changes (default configs/train/spike.json)")
+    t.add_argument("--small-config", type=Path, default=TRAIN_CONFIGS / "spike-small.json",
+                   help="the small-data config (default configs/train/spike-small.json)")
+    t.add_argument("--device", default="cuda", help="cuda or cpu (default cuda)")
     return p.parse_args(argv)
 
 
@@ -381,6 +445,10 @@ def main(argv=None) -> int:
             import torch
             if a.device.startswith("cuda") and not torch.cuda.is_available():
                 raise ValueError("CUDA를 쓸 수 없습니다 (--device cpu로 실행하거나 GPU를 확인하세요)")
+        if a.command == "trial":
+            run_trial(ctx, a.train_config, a.small_config)
+            out = ctx.results / TRIAL.name
+        elif a.command == "run":
             quarters = tuple(a.quarters.split(",")) if a.quarters else None
             record = run_experiment(ctx, EXPERIMENTS[a.experiment], a.train_config, quarters, score=not a.no_score)
             out = ctx.results / record["experiment"]

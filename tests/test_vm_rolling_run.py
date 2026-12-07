@@ -3,6 +3,7 @@ the cold-start scores and the collected files run for real on two toy folders (c
 run 2) on the CPU; the folder steps (data tool, prep, LLM profiles, encoder) are checked for their arguments only.
 Skipped without the training packages (requirements-gpu.txt)."""
 
+import dataclasses
 import json
 import sys
 from pathlib import Path
@@ -149,6 +150,48 @@ def test_collected_and_scored_files_are_not_overwritten(toy, tmp_path):
         rr.score_once(ctx, out, score)
     (score / "score_eval.json").write_text(json.dumps({"input": {"sha256": mp.file_hash(out)}}), encoding="utf-8")
     rr.score_once(ctx, out, score)                                         # done: skipped, nothing run
+
+
+def test_trial(toy, tmp_path, monkeypatch):
+    """Design 5.1 on the toy: run 1 of cut 2025Q3 with each setting, the winner by valid Recall@10."""
+    ctx, base, first, second, prepared = toy
+    monkeypatch.setattr(rr, "TRIAL", dataclasses.replace(rr.TRIAL, profile="toy"))
+    monkeypatch.setattr(rr, "TRIAL_GRID", [(4, 1e-4), (2, 1e-3)])
+    small = write_config(tmp_path / "small.json", {**BASE, "batch_size": 8, "mae_msize": 1})
+    record = rr.run_trial(ctx, base, small)
+    assert prepared == [("main", "2025Q3", "toy", True)]
+
+    expected = [("trial-b4-lr1e-4.json", base, 4, 1e-4, 2), ("trial-b2-lr1e-3.json", base, 2, 1e-3, 2),
+                ("trial-small.json", small, 8, 1e-4, 1)]
+    assert [(s["config"], s["from"]["file"], s["batch_size"], s["lr"], s["mae_msize"]) for s in record["settings"]] \
+        == [(c, str(p), b, lr, m) for c, p, b, lr, m in expected]
+    for s in record["settings"]:
+        meta = json.loads((Path(s["run"]) / "meta.json").read_text(encoding="utf-8"))
+        assert Path(s["run"]).parent.parent == first.domain and meta["config_file"] == s["config"]
+        assert (meta["config"]["valid"], meta["config"].get("history_days", 0)) == ("candidates", 0)
+        assert meta["candidates"]["file"] == str(first.domain / "eval" / "c2025Q3.csv")
+        assert (s["valid"], s["best_epoch"]) == (meta["valid"], meta["best_epoch"])
+    scores = [s["valid"]["recall@10"] for s in record["settings"]]
+    assert record["best"] == record["settings"][scores.index(max(scores))]["config"]     # equal: the earlier
+    saved = json.loads((ctx.results / "trial" / rr.RECORD).read_text(encoding="utf-8"))
+    assert saved["settings"] == record["settings"] and saved["best"] == record["best"]
+
+    before = train_dirs(first)                                             # the same command again: nothing new
+    assert rr.run_trial(ctx, base, small)["settings"] == record["settings"] and train_dirs(first) == before
+
+
+def test_trial_command(monkeypatch):
+    called = []
+    monkeypatch.setattr(rr, "run_trial", lambda ctx, base, small: called.append((ctx.device, base, small)))
+    assert rr.main(["trial", "--device", "cpu"]) == 0
+    assert called == [("cpu", rr.TRAIN_CONFIGS / "spike.json", rr.TRAIN_CONFIGS / "spike-small.json")]
+    for name in ("spike.json", "spike-small.json"):                       # the repo configs pass the topk check
+        rr.load_base(rr.TRAIN_CONFIGS / name)
+
+
+@pytest.mark.parametrize("lr, name", [(1e-4, "1e-4"), (1e-3, "1e-3"), (0.0005, "5e-4")])
+def test_lr_name(lr, name):
+    assert rr.lr_name(lr) == name
 
 
 def test_experiments():
