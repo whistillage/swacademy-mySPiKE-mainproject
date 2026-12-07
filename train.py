@@ -21,6 +21,12 @@ Output folder: meta.json (inputs and their hashes, config, environment, status, 
 results), train.log (loss per epoch, evaluations), best.pth (best model parameters),
 tensorboard/.
 
+Options of the vehicle_market rolling evaluation (its design 5.2 - 5.6), config keys left at their defaults
+otherwise: valid candidates (the best epoch picked on a candidates file, --candidates), valid none (a fixed
+number of epochs, the last model kept as best.pth), kg false (no knowledge graph), history_days (only recent
+train pairs). With --candidates the kept model's score of each candidate goes to scores.csv
+(target_id,user_id,item_id,score).
+
 Exit codes: 0 success, 2 config error (command line, config file, missing folder, no GPU), 3 tracking error
 (the input records do not match each other or the files).
 
@@ -29,14 +35,15 @@ Needs requirements-gpu.txt (torch, torch_geometric, torch_scatter, scipy, tensor
 
 import argparse
 import csv
+import io
 import json
 import platform
 import random
 import sys
 from collections import defaultdict
 from copy import deepcopy
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
@@ -74,11 +81,31 @@ CONFIG_KEYS = {
     "anchor_ratio": float,       # share of nodes sampled as anchors for the alignment loss
     "num_repeat": int,           # anchor samplings per step
     "mae_msize": int,            # KG edges masked by attention at each step (needs at least that many edges)
+    # vehicle_market rolling design 5.2 - 5.5. Each has a value that keeps the authors' procedure
+    # (OPTION_DEFAULTS); a run records them only when they differ from it, so older records stay comparable
+    "valid": str,                # split: valid.txt picks the best epoch and test.txt is scored once (the authors');
+                                 # candidates: the targets of the --candidates file, ranked among their candidates
+                                 # (design 5.2); none: exactly `epochs` epochs, the last model kept (5.3)
+    "kg": bool,                  # false: no knowledge graph, and its aux nodes left out of the model (5.4)
+    "history_days": int,         # train pairs with a review within this many days of the latest review; 0 all (5.5)
 }
-AT_LEAST_0 = ("weight_decay", "decay_weight", "text_rho", "align_coef")
+AT_LEAST_0 = ("weight_decay", "decay_weight", "text_rho", "align_coef", "history_days")
 AT_LEAST_1 = ("epochs", "batch_size", "eval_step", "patience", "eval_batch_size", "layer_num", "num_repeat",
               "mae_msize")
 RATES = ("node_dropout_rate", "mess_dropout_rate")     # 0 <= rate < 1
+VALID_MODES = ("split", "candidates", "none")
+OPTION_DEFAULTS = {"valid": "split", "kg": True, "history_days": 0}
+DAY = 86400              # seconds; history_days counts in days of the review timestamps (Unix seconds)
+
+
+def option(cfg, key: str):
+    """A rolling-design option of a config, or of a run record that left it out at its default."""
+    return (cfg or {}).get(key, OPTION_DEFAULTS[key])
+
+
+def recorded_config(cfg: dict) -> dict:
+    """The config as a run records it: the options at their defaults left out (as before they existed)."""
+    return {k: v for k, v in cfg.items() if not (k in OPTION_DEFAULTS and v == OPTION_DEFAULTS[k])}
 
 
 def load_config(path: Path) -> dict:
@@ -112,6 +139,8 @@ def load_config(path: Path) -> dict:
     for key in RATES:
         if not 0 <= data[key] < 1:
             raise ValueError(f"설정 키 {key}의 값은 0 이상 1 미만이어야 합니다: {data[key]}")
+    if data["valid"] not in VALID_MODES:
+        raise ValueError(f"설정 키 valid는 {', '.join(VALID_MODES)} 중 하나여야 합니다: {data['valid']!r}")
     if not 0 < data["anchor_ratio"] <= 1:
         raise ValueError(f"설정 키 anchor_ratio의 값은 0보다 크고 1 이하여야 합니다: {data['anchor_ratio']}")
     if data["embedding_size"] < 2 or data["embedding_size"] % 2:
@@ -193,6 +222,7 @@ class Data:
     train_user_dict: dict
     valid_set: tuple                # (answers, items left out of the ranking); picks the best epoch
     test_set: tuple
+    notes: dict = field(default_factory=dict)   # what the rolling-design options did, for the run record
 
 
 def read_cf(file_name) -> np.ndarray:
@@ -342,20 +372,58 @@ def check_range(cf: np.ndarray, name: str, n_users: int, n_items: int):
         raise TrackingError(f"{name}에 prep 개수(사용자 {n_users:,}, 아이템 {n_items:,})를 벗어난 번호가 있습니다")
 
 
-def load_data(inputs: Inputs, device: str) -> Data:
+def utc(ts) -> str:
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def recent_pairs(prep_dir: Path, train_cf: np.ndarray, days: int) -> tuple:
+    """vehicle_market rolling design 5.5: the train pairs with a review within `days` days of the latest
+    review of any train pair (later than that moment minus days), from the review timestamps of the prep's
+    interactions.jsonl. Returns (the kept pairs, what was done)."""
+    times = {}
+    with open(prep_dir / "interactions.jsonl", encoding="utf-8") as f:
+        for line in f:
+            if line.strip():
+                row = json.loads(line)
+                times[(row["user_idx"], row["item_idx"])] = [r.get("timestamp") for r in row["reviews"]]
+    newest = []
+    for u, i in train_cf:
+        ts = times.get((int(u), int(i)))
+        if not ts or not all(isinstance(t, (int, float)) and not isinstance(t, bool) for t in ts):
+            raise TrackingError(f"prep interactions.jsonl에 학습 쌍 (사용자 {u}, 아이템 {i})의 리뷰 시각(timestamp)이 "
+                                f"없어 history_days를 쓸 수 없습니다")
+        newest.append(max(ts))
+    newest = np.array(newest, dtype=np.float64)
+    latest = newest.max()
+    start = latest - days * DAY
+    keep = newest > start
+    if not keep.any():
+        raise TrackingError(f"history_days {days}로 남는 학습 쌍이 없습니다")
+    return train_cf[keep], {"days": days, "latest_review": utc(latest), "after": utc(start),
+                            "pairs_kept": int(keep.sum()), "pairs_dropped": int((~keep).sum()),
+                            "oldest_kept_review": utc(newest[keep].min())}
+
+
+def load_data(inputs: Inputs, device: str, cfg: dict | None = None) -> Data:
     """Our layout (design chapter 4): counts from the prep meta.json (4.3), valid picks the best epoch and
-    test leaves out the user's train and valid items (5.2)."""
+    test leaves out the user's train and valid items (5.2). cfg: the run's config (or its record), for the
+    rolling-design options. kg false: no KG edges, items only as entities (the aux nodes and their vectors
+    left out), one relation (interact). history_days: only the recent train pairs make the graph, the
+    positives and the negatives' exclusions; valid and test still leave out every train item."""
     prep = read_json(inputs.prep_dir / "meta.json")
     try:
         n_users, n_items, n_aux, n_relations = (int(prep[k]) for k in ("n_users", "n_items", "n_aux", "n_relations"))
     except (KeyError, TypeError, ValueError):
         raise TrackingError(f"{inputs.prep_dir / 'meta.json'}에 n_users, n_items, n_aux, n_relations가 없습니다") from None
+    kg_on = option(cfg, "kg")
+    if not kg_on:
+        n_aux, n_relations = 0, 0
     counts = {"user_num": n_users, "item_num": n_items, "entity_num": n_items + n_aux,
               "node_num": n_items + n_aux + n_users, "relation_num": 2 * n_relations + 1}
 
     user_vec = checked_vectors(inputs.emb_dir / "user_embeddings.npz", 0, n_users)
     item_vec = checked_vectors(inputs.emb_dir / "item_embeddings.npz", 0, n_items)
-    aux_vec = checked_vectors(inputs.emb_dir / "aux_embeddings.npz", n_items, n_aux)
+    aux_vec = checked_vectors(inputs.emb_dir / "aux_embeddings.npz", n_items, n_aux) if kg_on else item_vec[:0]
     if not user_vec.shape[1] == item_vec.shape[1] == aux_vec.shape[1]:
         raise TrackingError(f"임베딩 차원이 서로 다릅니다: 사용자 {user_vec.shape[1]}, 아이템 {item_vec.shape[1]}, "
                             f"aux {aux_vec.shape[1]}")
@@ -363,26 +431,38 @@ def load_data(inputs: Inputs, device: str) -> Data:
     split = {name: read_cf(inputs.prep_dir / f"{name}.txt") for name in ("train", "valid", "test")}
     for name, cf in split.items():
         check_range(cf, f"{name}.txt", n_users, n_items)
-    kg = read_kg_csv(inputs.prep_dir / "kg.csv")
-    if len(kg) == 0:
-        raise TrackingError(f"{inputs.prep_dir / 'kg.csv'}에 삼중항이 없습니다")
-    if kg[:, [0, 2]].min() < 0 or kg[:, [0, 2]].max() >= counts["entity_num"] or kg[:, 1].min() < 0 \
-            or kg[:, 1].max() >= n_relations:
-        raise TrackingError(f"kg.csv에 prep 개수(노드 {counts['entity_num']:,}, 관계 {n_relations})를 벗어난 번호가 있습니다")
-    triplets = full_kg(kg)
-    if int(triplets[:, 1].max()) + 1 != counts["relation_num"]:
-        raise TrackingError(f"kg.csv의 관계 번호가 prep의 관계 {n_relations}개와 맞지 않습니다 (쓰지 않는 관계가 있음)")
+    if option(cfg, "valid") == "split" and not len(split["valid"]):
+        raise ValueError(f"{inputs.prep_dir / 'valid.txt'}가 비어 있습니다: 나누지 않은 prep은 설정 valid를 "
+                         f"candidates나 none으로 학습합니다")
+    if kg_on:
+        kg = read_kg_csv(inputs.prep_dir / "kg.csv")
+        if len(kg) == 0:
+            raise TrackingError(f"{inputs.prep_dir / 'kg.csv'}에 삼중항이 없습니다")
+        if kg[:, [0, 2]].min() < 0 or kg[:, [0, 2]].max() >= counts["entity_num"] or kg[:, 1].min() < 0 \
+                or kg[:, 1].max() >= n_relations:
+            raise TrackingError(f"kg.csv에 prep 개수(노드 {counts['entity_num']:,}, 관계 {n_relations})를 벗어난 번호가 있습니다")
+        triplets = full_kg(kg)
+        if int(triplets[:, 1].max()) + 1 != counts["relation_num"]:
+            raise TrackingError(f"kg.csv의 관계 번호가 prep의 관계 {n_relations}개와 맞지 않습니다 (쓰지 않는 관계가 있음)")
+        kg_edges = triplets[:, [0, 2, 1]]
+    else:
+        kg_edges = np.zeros((0, 3), dtype=np.int32)
 
+    notes = {}
+    train_cf = split["train"]
+    if option(cfg, "history_days"):
+        train_cf, notes["history"] = recent_pairs(inputs.prep_dir, train_cf, option(cfg, "history_days"))
     train_user_dict, valid_user_dict, test_user_dict = (user_dict(split[n]) for n in ("train", "valid", "test"))
     seen = defaultdict(list)                      # test leaves out train and valid items (design 5.2)
     for u in test_user_dict:
         seen[u] = train_user_dict[u] + valid_user_dict[u]
+    used_user_dict = user_dict(train_cf) if "history" in notes else train_user_dict
     return Data(counts,
                 torch.from_numpy(user_vec).to(device),
                 torch.from_numpy(np.concatenate([item_vec, aux_vec], axis=0)).to(device),
-                ui_matrix(split["train"], n_users, n_items), triplets[:, [0, 2, 1]],
-                split["train"], train_user_dict,
-                valid_set=(valid_user_dict, train_user_dict), test_set=(test_user_dict, seen))
+                ui_matrix(train_cf, n_users, n_items), kg_edges,
+                train_cf, used_user_dict,
+                valid_set=(valid_user_dict, train_user_dict), test_set=(test_user_dict, seen), notes=notes)
 
 
 # ---------------------------------------------------------------- evaluation (authors' metrics.py)
@@ -446,6 +526,115 @@ def format_eval(result: dict, topk: list) -> str:
                     for name in ("recall", "ndcg"))
 
 
+# ---------------------------------------------------------------- candidates (vehicle_market rolling design 5.2, 5.6)
+
+CANDIDATE_COLUMNS = ["user_id", "target_id", "item_id", "answer"]
+SCORES_FILE = "scores.csv"
+
+
+@dataclass
+class Target:
+    """One target of a candidates file: the model user that scores it, its candidates in file order."""
+    target_id: str
+    user_id: str
+    user: int                 # user_idx
+    item_ids: list
+    items: np.ndarray         # item_idx of each candidate, -1 for an item the prep does not have
+    answers: list             # 1 / 0 per candidate, or None when the answers are not known yet
+
+
+@dataclass
+class Candidates:
+    """A candidates file (tools/vm_rolling_data.py's eval/c<quarter>.csv) on this prep's numbering."""
+    path: Path
+    targets: list             # the targets with a model user
+    stats: dict
+
+
+def read_ids(path: Path, id_key: str, idx_key: str) -> dict:
+    with open(path, encoding="utf-8", newline="") as f:
+        return {r[id_key]: int(r[idx_key]) for r in csv.DictReader(f)}
+
+
+def read_candidates(path: Path, prep_dir: Path) -> Candidates:
+    """Targets with an empty user_id have no model user here (the cold-start route scores them) and are left
+    out; a user_id the prep does not have stops the run (design 3.2: none is left out silently). A candidate
+    item the prep does not have (no interaction before the cut) cannot be scored: it is ranked last, as the
+    data team's scorer ranks an item without a score."""
+    with open(path, encoding="utf-8", newline="") as f:
+        reader = csv.DictReader(f)
+        if reader.fieldnames != CANDIDATE_COLUMNS:
+            raise TrackingError(f"후보 파일의 열이 {','.join(CANDIDATE_COLUMNS)}가 아닙니다: {path} ({reader.fieldnames})")
+        rows = list(reader)
+    users, items = read_ids(prep_dir / "user_list.csv", "user_id", "user_idx"), read_ids(prep_dir / "item_list.csv",
+                                                                                        "item_id", "item_idx")
+    by_target = {}
+    for n, r in enumerate(rows, 2):
+        if r["answer"] not in ("1", "0", ""):
+            raise TrackingError(f"후보 파일 {path.name}:{n}의 answer는 1, 0 또는 빈칸이어야 합니다: {r['answer']!r}")
+        t = by_target.setdefault(r["target_id"], {"user_id": r["user_id"], "rows": []})
+        if t["user_id"] != r["user_id"]:
+            raise TrackingError(f"후보 파일 {path.name}:{n}: 대상 {r['target_id']}의 user_id가 줄마다 다릅니다")
+        t["rows"].append(r)
+    missing = sorted({t["user_id"] for t in by_target.values() if t["user_id"] and t["user_id"] not in users})
+    if missing:
+        raise TrackingError(f"후보 파일의 사용자가 prep에 없습니다: {', '.join(missing[:5])}"
+                            + (f" 외 {len(missing) - 5}명" if len(missing) > 5 else ""))
+    targets = [Target(target, t["user_id"], users[t["user_id"]], [r["item_id"] for r in t["rows"]],
+                      np.array([items.get(r["item_id"], -1) for r in t["rows"]], dtype=np.int64),
+                      [None if r["answer"] == "" else int(r["answer"]) for r in t["rows"]])
+               for target, t in by_target.items() if t["user_id"]]
+    known = {a is not None for t in targets for a in t.answers}
+    if len(known) > 1:
+        raise TrackingError(f"후보 파일 {path.name}에 정답이 있는 줄과 없는 줄이 섞여 있습니다")
+    return Candidates(path, targets, {
+        "rows": len(rows), "targets": len(targets), "targets_without_model_user": len(by_target) - len(targets),
+        "candidates": sum(len(t.items) for t in targets),
+        "unknown_items": sum(int((t.items < 0).sum()) for t in targets),
+        "answers_known": known != {False}})
+
+
+def candidate_scores(model, cands: Candidates) -> list:
+    """Each target's candidate scores, user vector . item vector as the model ranks (rating), -inf for an
+    item the prep does not have."""
+    model.eval()
+    with torch.no_grad():
+        user_emb, item_emb = model.generate()
+        users = torch.tensor([t.user for t in cands.targets], dtype=torch.long, device=user_emb.device)
+        scores = model.rating(user_emb[users], item_emb).cpu().numpy().astype(np.float64)
+    return [np.where(t.items >= 0, row[np.maximum(t.items, 0)], -np.inf) for t, row in zip(cands.targets, scores)]
+
+
+def evaluate_candidates(model, cands: Candidates, topk: list) -> dict:
+    """Design 5.2: each target's candidates ranked by score (ties in file order), seen items not left out;
+    Recall@K = answers in the top K / answers, NDCG@K as evaluate(), both the data team's definitions. Targets
+    without an answer are left out of the average, as in their scorer."""
+    result = {"recall": np.zeros(len(topk)), "ndcg": np.zeros(len(topk))}
+    scored = [(t, s) for t, s in zip(cands.targets, candidate_scores(model, cands)) if any(t.answers)]
+    width = max(max(topk), max((len(t.items) for t, _ in scored), default=0))
+    for t, s in scored:
+        order = np.argsort(-s, kind="stable")
+        r = np.zeros((1, width))
+        r[0, :len(order)] = np.array(t.answers, dtype=float)[order]
+        answers = [[k for k, a in enumerate(t.answers) if a]]
+        for j, k in enumerate(topk):
+            result["recall"][j] += recall_sum(answers, r, k) / len(scored)
+            result["ndcg"][j] += ndcg_sum(answers, r, k) / len(scored)
+    return result
+
+
+def write_scores(model, cands: Candidates, path: Path):
+    """Design 5.6: the model's score of every candidate of the targets with a model user (empty for an item the
+    prep does not have)."""
+    buf = io.StringIO()
+    w = csv.writer(buf, lineterminator="\n")
+    w.writerow(["target_id", "user_id", "item_id", "score"])
+    for t, s in zip(cands.targets, candidate_scores(model, cands)):
+        w.writerows([t.target_id, t.user_id, item, "" if v == -np.inf else repr(float(v))]
+                    for item, v in zip(t.item_ids, s))
+    write_atomic(path, buf.getvalue())
+
+
 # ---------------------------------------------------------------- training (authors' Trainer)
 
 class Log:
@@ -480,11 +669,15 @@ def train_epoch(model, optimizer, loader, epoch: int, epochs: int, batch_size: i
     log(f"[Epoch {epoch:3d} / {epochs:3d}] " + "".join(f"{name}: {v:.4f} " for name, v in loss_log.items()))
 
 
-def fit(cfg: dict, data: Data, out: Path, device: str, log) -> dict:
-    """The authors' Trainer.train with early stopping, then the test with the best parameters."""
+def fit(cfg: dict, data: Data, out: Path, device: str, log, candidates: Candidates | None = None) -> dict:
+    """The authors' Trainer.train with early stopping, then the test with the best parameters. valid
+    candidates: the same, on the candidates (design 5.2), and no test. valid none: exactly `epochs` epochs and
+    the last parameters (5.3). With candidates, the kept model's scores of them go to scores.csv (5.6). The
+    kept parameters are saved as best.pth in every mode, where the export tools read them."""
     from torch.utils.tensorboard import SummaryWriter
     from spike_model import SPiKE
 
+    mode = option(cfg, "valid")
     model = SPiKE({**cfg, **data.counts, "device": device}, data).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=cfg["lr"], weight_decay=cfg["weight_decay"])
     train_loader = tud.DataLoader(TrainDataset(data.train_cf, data.train_user_dict, data.counts["item_num"]),
@@ -492,12 +685,14 @@ def fit(cfg: dict, data: Data, out: Path, device: str, log) -> dict:
     valid_loader = tud.DataLoader(EvalDataset(*data.valid_set), batch_size=cfg["eval_batch_size"], shuffle=False)
     test_loader = tud.DataLoader(EvalDataset(*data.test_set), batch_size=cfg["eval_batch_size"], shuffle=False)
     writer = SummaryWriter(log_dir=str(out / "tensorboard"))
+    validate = ((lambda: evaluate(model, valid_loader, cfg["topk"], device)) if mode == "split"
+                else (lambda: evaluate_candidates(model, candidates, cfg["topk"])))
 
     best_metric, best_epoch, best_state, patience_used = -1e9, 0, None, 0
     for epoch in range(cfg["epochs"]):
         train_epoch(model, optimizer, train_loader, epoch, cfg["epochs"], cfg["batch_size"], device, log, writer)
-        if epoch % cfg["eval_step"] == 0:
-            result = evaluate(model, valid_loader, cfg["topk"], device)
+        if mode != "none" and epoch % cfg["eval_step"] == 0:
+            result = validate()
             for j, k in enumerate(cfg["topk"]):
                 writer.add_scalar(f"recall@{k}/valid", result["recall"][j], epoch)
                 writer.add_scalar(f"ndcg@{k}/valid", result["ndcg"][j], epoch)
@@ -511,12 +706,22 @@ def fit(cfg: dict, data: Data, out: Path, device: str, log) -> dict:
             if patience_used == cfg["patience"]:
                 break
 
-    log(f"Best Epoch {best_epoch}")
-    model.load_state_dict(best_state)
-    valid = evaluate(model, valid_loader, cfg["topk"], device)
-    log(f"best valid {format_eval(valid, cfg['topk'])}")
-    test = evaluate(model, test_loader, cfg["topk"], device)
-    log(f"best test {format_eval(test, cfg['topk'])}")
+    valid = test = None
+    if mode == "none":
+        best_epoch, best_state = epoch, deepcopy(model.state_dict())
+        log(f"Last Epoch {best_epoch}: the model of the last epoch is kept (valid none)")
+    else:
+        log(f"Best Epoch {best_epoch}")
+        model.load_state_dict(best_state)
+        valid = validate()
+        log(f"best valid {format_eval(valid, cfg['topk'])}")
+        if mode == "split":
+            test = evaluate(model, test_loader, cfg["topk"], device)
+            log(f"best test {format_eval(test, cfg['topk'])}")
+    if candidates is not None:
+        write_scores(model, candidates, out / SCORES_FILE)
+        log(f"scores of {candidates.stats['candidates']:,} candidates of {candidates.stats['targets']} targets "
+            f"({candidates.path.name}) -> {SCORES_FILE}")
     torch.save(best_state, out / "best.pth")
     writer.close()
     return {"best_epoch": best_epoch, "epochs_run": epoch + 1, "valid": valid, "test": test}
@@ -524,17 +729,25 @@ def fit(cfg: dict, data: Data, out: Path, device: str, log) -> dict:
 
 # ---------------------------------------------------------------- run record (design 6.2)
 
-def run_record(a: argparse.Namespace, cfg: dict, inputs: Inputs, hashes: dict, data: Data) -> dict:
-    """meta.json of a run as it starts: what it reads, with which settings, on what."""
-    return {
+def run_record(a: argparse.Namespace, cfg: dict, inputs: Inputs, hashes: dict, data: Data,
+               candidates: Candidates | None = None) -> dict:
+    """meta.json of a run as it starts: what it reads, with which settings, on what. The config without the
+    rolling-design options at their defaults; the candidates file and what history_days did, when used."""
+    record = {
         "domain": inputs.domain_dir.name, "prep_version": inputs.prep_version,
         "profile_version": inputs.profile_version, "embedding": inputs.embedding,
-        "config_file": a.config.name, "config": cfg, "counts": data.counts, "inputs": hashes,
+        "config_file": a.config.name, "config": recorded_config(cfg), "counts": data.counts, "inputs": hashes,
+    }
+    if candidates is not None:
+        record["candidates"] = {"file": str(candidates.path), "sha256": file_hash(candidates.path), **candidates.stats}
+    record.update(data.notes)
+    record.update({
         "env": {**git_info(), "python": platform.python_version(), "torch": package_version("torch"),
                 "torch_geometric": package_version("torch_geometric"),
                 "torch_scatter": package_version("torch_scatter"), "device": device_name(a.device)},
         "status": "incomplete", "started": now(), "finished": None,
-    }
+    })
+    return record
 
 
 def save_record(out: Path, record: dict):
@@ -555,6 +768,8 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--embedding", required=True, help="embedding name (its config file name), e.g. simcse-roberta-large")
     p.add_argument("--config", required=True, type=Path, help="configs/train/<name>.json")
     p.add_argument("--device", default="cuda", help="cuda or cpu (default cuda)")
+    p.add_argument("--candidates", type=Path, help="a candidates file, e.g. data/<domain>/eval/c2025Q3.csv: "
+                                                   "validated on with valid candidates; its scores go to scores.csv")
     return p.parse_args(argv)
 
 
@@ -568,6 +783,10 @@ def main(argv=None) -> int:
             raise ValueError(f"설정 파일 이름은 영어 소문자, 숫자, '-'만 쓴 .json이어야 합니다: {a.config.name}")
         if a.device.startswith("cuda") and not torch.cuda.is_available():
             raise ValueError("CUDA를 쓸 수 없습니다 (--device cpu로 실행하거나 GPU를 확인하세요)")
+        if option(cfg, "valid") == "candidates" and a.candidates is None:
+            raise ValueError("설정 valid가 candidates이면 --candidates로 후보 파일을 주어야 합니다")
+        if a.candidates is not None and not a.candidates.is_file():
+            raise ValueError(f"후보 파일이 없습니다: {a.candidates}")
         inputs = find_inputs(a.domain_dir, a.profile, a.embedding)
     except ValueError as e:
         print(f"설정 오류: {e}")
@@ -579,7 +798,13 @@ def main(argv=None) -> int:
     init_seed(cfg["seed"])
     try:
         hashes = check_records(inputs)
-        data = load_data(inputs, a.device)
+        data = load_data(inputs, a.device, cfg)
+        candidates = read_candidates(a.candidates, inputs.prep_dir) if a.candidates is not None else None
+        if option(cfg, "valid") == "candidates" and not candidates.stats["answers_known"]:
+            raise ValueError(f"정답이 없는 후보 파일로는 검증할 수 없습니다: {a.candidates}")
+    except ValueError as e:
+        print(f"설정 오류: {e}")
+        return 2
     except TrackingError as e:
         print(f"추적 오류: {e}")
         return 3
@@ -587,16 +812,25 @@ def main(argv=None) -> int:
     if out.exists():
         print(f"설정 오류: 실행 폴더가 이미 있습니다: {out}")
         return 2
-    record = run_record(a, cfg, inputs, hashes, data)
+    record = run_record(a, cfg, inputs, hashes, data, candidates)
     out.mkdir(parents=True)
     save_record(out, record)                      # incomplete until training ends (design 6.2)
     log = Log(out / "train.log")
     log(f"config {a.config}: {json.dumps(cfg)}")
-    log(f"data {inputs.prep_dir} + {inputs.emb_dir}: {data.counts}, train pairs {len(data.train_cf):,}, "
-        f"best epoch picked on valid")
-    result = fit(cfg, data, out, a.device, log)
+    picked = {"split": "best epoch picked on valid",
+              "candidates": f"best epoch picked on the candidates of {a.candidates}",
+              "none": f"no validation, the last of {cfg['epochs']} epochs kept"}[option(cfg, "valid")]
+    log(f"data {inputs.prep_dir} + {inputs.emb_dir}: {data.counts}, train pairs {len(data.train_cf):,}, {picked}")
+    if "history" in data.notes:
+        h = data.notes["history"]
+        log(f"history_days {h['days']}: train pairs with a review after {h['after']} "
+            f"({h['pairs_kept']:,} kept, {h['pairs_dropped']:,} left out)")
+    result = fit(cfg, data, out, a.device, log, candidates)
     record.update(status="done", finished=now(), best_epoch=result["best_epoch"], epochs_run=result["epochs_run"],
-                  valid=metric_values(result["valid"], cfg["topk"]), test=metric_values(result["test"], cfg["topk"]))
+                  **{name: None if result[name] is None else metric_values(result[name], cfg["topk"])
+                     for name in ("valid", "test")})
+    if candidates is not None:
+        record["scores"] = {"file": SCORES_FILE, "sha256": file_hash(out / SCORES_FILE)}
     save_record(out, record)
     # Elapsed time from the recorded start and finish, so the log and meta.json agree. (time.monotonic() ran
     # about 3% slow in WSL2 on the book run: 232.3 min against 239.6 min of wall time.)

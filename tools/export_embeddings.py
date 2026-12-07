@@ -51,13 +51,16 @@ class UsageError(Exception):
 
 
 def read_run(run: Path) -> dict:
-    """The run's meta.json; the run must be finished and have its best.pth."""
+    """The run's meta.json; the run must be finished and have its best.pth and test scores (the check)."""
     if not (run / "meta.json").is_file():
         raise UsageError(f"학습 실행 폴더가 아니거나 meta.json이 없습니다: {run}")
     meta = tr.read_json(run / "meta.json")
     if meta.get("status") != "done" or not (run / "best.pth").is_file():
         raise UsageError(f"끝난 학습이 아닙니다 (status {meta.get('status')}, best.pth 있음 "
                          f"{(run / 'best.pth').is_file()}): {run}")
+    if meta.get("test") is None:
+        raise UsageError(f"test 점수가 없는 실행이라 (설정 valid {meta['config'].get('valid')}) 내보낸 벡터를 "
+                         f"검사할 수 없습니다: {run}")
     return meta
 
 
@@ -136,8 +139,9 @@ def sample_users(data) -> list:
 
 
 def bought(data, u: int) -> set:
-    """Every item the user bought in the data: train, valid and test."""
-    return {*data.train_user_dict.get(u, []), *data.valid_set[0].get(u, []), *data.test_set[0].get(u, [])}
+    """Every item the user bought in the data: train, valid and test. The train items from valid_set's
+    history lists: all of them, also when history_days trained on fewer (train_user_dict)."""
+    return {*data.valid_set[1].get(u, []), *data.valid_set[0].get(u, []), *data.test_set[0].get(u, [])}
 
 
 def sample_rows(users, items, data, user_list: list, item_list: list, top: int) -> list:
@@ -249,7 +253,7 @@ def export(run: Path, device: str, top: int, log=print) -> Path:
     if out.exists():
         raise UsageError(f"이미 내보냈습니다: {out} (다시 만들려면 폴더를 직접 지우세요)")
     inputs = load_inputs(run, meta)
-    data = tr.load_data(inputs, device)
+    data = tr.load_data(inputs, device, meta["config"])     # the run's options (kg, history_days) build the same model
     n_users, n_items = data.counts["user_num"], data.counts["item_num"]
     user_list = read_list(inputs.prep_dir / "user_list.csv", "user_idx", n_users)
     item_list = read_list(inputs.prep_dir / "item_list.csv", "item_idx", n_items)

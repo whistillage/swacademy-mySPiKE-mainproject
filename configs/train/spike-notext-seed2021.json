@@ -18,5 +18,8 @@
   "align_coef": 0,
   "anchor_ratio": 0.1,
   "num_repeat": 8,
-  "mae_msize": 256
+  "mae_msize": 256,
+  "valid": "split",
+  "kg": true,
+  "history_days": 0
 }

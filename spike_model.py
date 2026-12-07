@@ -11,6 +11,9 @@ LICENSE-SPiKE.txt). The computation is unchanged. Changes:
   mae_coef, ui_mat. Node dropout is applied on every step as before (the authors' flag was never read).
 - _convert_sp_mat_to_tensor builds the index tensor from one numpy array instead of a list of arrays (same
   values; torch warned that the list was very slow).
+- cfg "kg" false (train.py, vehicle_market rolling design 5.4): the graph has no KG edges, so cal_loss skips
+  the edge sampling, the attention scores and the masking of KG edges, and shared_layer_agg gives the
+  entities a zero aggregate. With kg true (the default) nothing changes.
 
 Needs torch, torch_scatter, torch_geometric and scipy (requirements-gpu.txt).
 """
@@ -78,6 +81,10 @@ class TextAttnHGCN(nn.Module):
             )
 
     def shared_layer_agg(self, user_emb, entity_emb, edge_index, edge_type, inter_edge, inter_edge_w, relation_emb):
+        if edge_index.shape[1] == 0:       # no knowledge graph (kg false): the entities get nothing from it
+            item_agg = inter_edge_w.unsqueeze(-1) * entity_emb[inter_edge[1, :]]
+            user_agg = scatter_sum(src=item_agg, index=inter_edge[0, :], dim_size=user_emb.shape[0], dim=0)
+            return torch.zeros_like(entity_emb), user_agg
         n_entities = entity_emb.shape[0]
         head, tail = edge_index
 
@@ -254,6 +261,7 @@ class SPiKE(nn.Module):
         self.device = cfg['device']
 
         self.mae_msize = cfg['mae_msize']
+        self.kg = cfg.get('kg', True)  # train config kg (vehicle_market rolling design 5.4)
         self.align_coef = cfg['align_coef']
         self.text_rho = cfg['text_rho']
 
@@ -322,26 +330,30 @@ class SPiKE(nn.Module):
         # entity_gcn_emb: [n_entity, channel]
         # user_gcn_emb: [n_users, channel]
         """node dropout"""
-        # 1. graph sprasification;
-        edge_index, edge_type = _relation_aware_edge_sampling(
-            self.edge_index, self.edge_type, self.n_relations, 1-self.node_dropout_rate)
-        # 2. compute rationale scores;
-        edge_attn_score, edge_attn_logits = self.gcn.norm_attn_computer(
-            item_emb, edge_index, edge_type, print=epoch_start, return_logits=True)
-        # for adaptive UI MAE
-        item_attn_mean_1 = scatter_mean(edge_attn_score, edge_index[0], dim=0, dim_size=self.n_entities)
-        item_attn_mean_1[item_attn_mean_1 == 0.] = 1.
-        item_attn_mean_2 = scatter_mean(edge_attn_score, edge_index[1], dim=0, dim_size=self.n_entities)
-        item_attn_mean_2[item_attn_mean_2 == 0.] = 1.
-        item_attn_mean = (0.5 * item_attn_mean_1 + 0.5 * item_attn_mean_2)[:self.n_items]
-        # for adaptive MAE training
-        std = torch.std(edge_attn_score).detach()
-        noise = -torch.log(-torch.log(torch.rand_like(edge_attn_score)))
-        edge_attn_score = edge_attn_score + noise
-        topk_v, topk_attn_edge_id = torch.topk(edge_attn_score, self.mae_msize, sorted=False)
-        top_attn_edge_type = edge_type[topk_attn_edge_id]
+        if self.kg:
+            # 1. graph sprasification;
+            edge_index, edge_type = _relation_aware_edge_sampling(
+                self.edge_index, self.edge_type, self.n_relations, 1-self.node_dropout_rate)
+            # 2. compute rationale scores;
+            edge_attn_score, edge_attn_logits = self.gcn.norm_attn_computer(
+                item_emb, edge_index, edge_type, print=epoch_start, return_logits=True)
+            # for adaptive UI MAE
+            item_attn_mean_1 = scatter_mean(edge_attn_score, edge_index[0], dim=0, dim_size=self.n_entities)
+            item_attn_mean_1[item_attn_mean_1 == 0.] = 1.
+            item_attn_mean_2 = scatter_mean(edge_attn_score, edge_index[1], dim=0, dim_size=self.n_entities)
+            item_attn_mean_2[item_attn_mean_2 == 0.] = 1.
+            item_attn_mean = (0.5 * item_attn_mean_1 + 0.5 * item_attn_mean_2)[:self.n_items]
+            # for adaptive MAE training
+            std = torch.std(edge_attn_score).detach()
+            noise = -torch.log(-torch.log(torch.rand_like(edge_attn_score)))
+            edge_attn_score = edge_attn_score + noise
+            topk_v, topk_attn_edge_id = torch.topk(edge_attn_score, self.mae_msize, sorted=False)
+            top_attn_edge_type = edge_type[topk_attn_edge_id]
 
-        enc_edge_index, enc_edge_type, masked_edge_index, masked_edge_type, mask_bool = _mae_edge_mask_adapt_mixed(edge_index, edge_type, topk_attn_edge_id)
+            enc_edge_index, enc_edge_type, masked_edge_index, masked_edge_type, mask_bool = _mae_edge_mask_adapt_mixed(edge_index, edge_type, topk_attn_edge_id)
+        else:
+            # kg false: no KG edges to sample, score or mask (vehicle_market rolling design 5.4)
+            enc_edge_index, enc_edge_type = self.edge_index, self.edge_type
 
         inter_edge, inter_edge_w = _sparse_dropout(self.inter_edge, self.inter_edge_w, 1-self.node_dropout_rate)
 

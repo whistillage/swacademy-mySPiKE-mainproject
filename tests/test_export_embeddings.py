@@ -15,7 +15,8 @@ for _name in ("scipy", "torch_scatter", "torch_geometric", "tensorboard"):
 
 import make_profiles as mp  # noqa: E402
 import train as tr  # noqa: E402
-from test_train import AUX_IDS, N_ENTITIES, N_ITEMS, N_USERS, RELATIONS, TOY, Ours, write_config  # noqa: E402
+from test_train import (AUX_IDS, N_ENTITIES, N_ITEMS, N_USERS, RELATIONS, TOY, Ours, write_config,  # noqa: E402
+                        write_interactions)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
 import export_embeddings as ee  # noqa: E402
@@ -24,14 +25,16 @@ USER_IDS = [f"U{u:02d}" for u in range(N_USERS)]
 ITEM_IDS = [f"0{i}9" for i in range(N_ITEMS)]           # a leading zero, kept as text
 
 
-def trained(tmp_path: Path):
-    """A toy domain with prep id lists (rows not in index order) and one finished 3-epoch run."""
+def trained(tmp_path: Path, cfg: dict = TOY):
+    """A toy domain with prep id lists (rows not in index order) and review times, and one finished 3-epoch
+    run."""
     ours = Ours(tmp_path)
     (ours.prep / "user_list.csv").write_text(
         "user_id,user_idx\n" + "".join(f"{USER_IDS[u]},{u}\n" for u in reversed(range(N_USERS))))
     (ours.prep / "item_list.csv").write_text(
         "item_id,item_idx,node_idx,name\n" + "".join(f"{ITEM_IDS[i]},{i},{i},Item {i}\n" for i in reversed(range(N_ITEMS))))
-    assert tr.main(ours.args(write_config(tmp_path / "toy.json", TOY))) == 0
+    write_interactions(ours)
+    assert tr.main(ours.args(write_config(tmp_path / "toy.json", cfg))) == 0
     [run] = list((ours.domain / "train").iterdir())
     return ours, run
 
@@ -94,6 +97,22 @@ def test_export(tmp_path):
     for u in (0, 2, 4):                                                 # the best items the user has not bought
         left = sorted(set(range(N_ITEMS)) - ee.bought(data, u), key=lambda i: -float(users[u] @ items[i]))
         assert [int(r["item_row"]) for r in rows if int(r["user_row"]) == u] == left[:2]
+
+
+def test_export_of_a_run_without_kg_on_the_recent_history(tmp_path):
+    """The run's options build the same model (the check passes), and purchases.txt still lists every train
+    item, not only the recent ones it trained on."""
+    _, run = trained(tmp_path, {**TOY, "kg": False, "history_days": 150})
+    assert ee.main([str(run), "--device", "cpu"]) == 0
+    m = json.loads((run / "export" / "manifest.json").read_text(encoding="utf-8"))
+    assert m["check"]["maxAbsDiff"] <= ee.TOLERANCE
+    assert (run / "export" / "purchases.txt").read_text(encoding="utf-8").splitlines()[0] == "0 1 2 3 4"
+
+
+def test_a_run_without_test_scores(tmp_path, capsys):
+    _, run = trained(tmp_path, {**TOY, "valid": "none"})
+    assert ee.main([str(run), "--device", "cpu"]) == 2
+    assert "test 점수가 없는 실행이라 (설정 valid none)" in capsys.readouterr().out
 
 
 def test_export_once(tmp_path, capsys):

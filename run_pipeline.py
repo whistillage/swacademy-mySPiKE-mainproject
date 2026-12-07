@@ -219,7 +219,7 @@ def finished_run(p: Pipeline):
         hashes = train.check_records(inputs)
     except (ValueError, mp.TrackingError):
         return None
-    config = train.load_config(p.train_config)
+    config = train.recorded_config(train.load_config(p.train_config))   # as a run records it
     for meta in sorted((p.domain_dir / "train").glob("*/meta.json"), reverse=True):
         try:
             record = json.loads(meta.read_text(encoding="utf-8"))

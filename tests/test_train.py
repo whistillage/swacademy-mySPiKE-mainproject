@@ -17,7 +17,8 @@ ROOT = Path(__file__).resolve().parent.parent
 AUTHOR_BOOK = {"seed": 2020, "lr": 0.0001, "weight_decay": 0.0, "epochs": 500, "batch_size": 1024, "eval_step": 10,
                "patience": 10, "topk": [10, 20, 40], "eval_batch_size": 1024, "layer_num": 2, "embedding_size": 64,
                "decay_weight": 1e-05, "node_dropout_rate": 0.5, "mess_dropout": True, "mess_dropout_rate": 0.1,
-               "text_rho": 0.25, "align_coef": 5.0, "anchor_ratio": 0.1, "num_repeat": 8, "mae_msize": 256}
+               "text_rho": 0.25, "align_coef": 5.0, "anchor_ratio": 0.1, "num_repeat": 8, "mae_msize": 256,
+               "valid": "split", "kg": True, "history_days": 0}
 TOY = {**AUTHOR_BOOK, "epochs": 3, "batch_size": 4, "eval_step": 1, "topk": [2, 4], "eval_batch_size": 4,
        "embedding_size": 8, "anchor_ratio": 0.5, "num_repeat": 2, "mae_msize": 2}
 NO_TEXT = {"text_rho": 0.0, "align_coef": 0.0}       # the text-free experiment (Step 7)
@@ -67,6 +68,10 @@ def test_repo_small_config_differs_only_in_batch_and_mask_size():
     ({**AUTHOR_BOOK, "topk": []}, "정수 목록"),
     ({**AUTHOR_BOOK, "topk": [10, 0]}, "정수 목록"),
     ({**AUTHOR_BOOK, "topk": [10, True]}, "정수 목록"),
+    ({**AUTHOR_BOOK, "valid": "test"}, "valid는 split, candidates, none 중 하나"),
+    ({**AUTHOR_BOOK, "kg": "false"}, "kg의 값은 bool"),
+    ({**AUTHOR_BOOK, "history_days": -1}, "history_days의 값은 0 이상"),
+    ({**AUTHOR_BOOK, "history_days": 700.0}, "history_days의 값은 int"),
     ([1], "JSON 객체"),
     ("{", "올바른 JSON"),
 ])
@@ -326,7 +331,8 @@ def test_run_record(gpu_packages, ours, tmp_path):
     assert list(meta) == ["domain", "prep_version", "profile_version", "embedding", "config_file", "config", "counts",
                           "inputs", "env", "status", "started", "finished", "best_epoch", "epochs_run", "valid", "test"]
     assert (meta["domain"], meta["prep_version"], meta["profile_version"], meta["embedding"]) == ("toy", "v1", "v1_toy", "enc")
-    assert (meta["config_file"], meta["config"]) == ("toy.json", tr.load_config(tmp_path / "toy.json"))
+    assert (meta["config_file"], meta["config"]) == ("toy.json", tr.recorded_config(tr.load_config(tmp_path / "toy.json")))
+    assert not {"valid", "kg", "history_days"} & set(meta["config"])    # at their defaults: recorded as before
     assert meta["counts"]["entity_num"] == 14 and meta["inputs"] == tr.check_records(ours.inputs())
     assert set(meta["env"]) == {"git_commit", "git_dirty", "python", "torch", "torch_geometric", "torch_scatter", "device"}
     assert meta["env"]["device"] == "cpu" and meta["env"]["torch"] == torch.__version__
@@ -416,3 +422,192 @@ def test_cuda_missing_exit_2(ours, tmp_path, monkeypatch, capsys):
     args = ours.args(write_config(tmp_path / "toy.json", TOY))
     assert tr.main(args[:-2]) == 2                                      # without --device cpu
     assert "CUDA를 쓸 수 없습니다" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------- vehicle_market rolling options (design 5.2 - 5.6)
+
+DAY = 86400
+T0 = 1_700_000_000
+
+
+def write_lists(o: Ours):
+    (o.prep / "user_list.csv").write_text("user_id,user_idx\n" + "".join(f"U{u},{u}\n" for u in range(N_USERS)))
+    (o.prep / "item_list.csv").write_text("item_id,item_idx,node_idx,name\n"
+                                          + "".join(f"I{i},{i},{i},Item {i}\n" for i in range(N_ITEMS)))
+
+
+def write_interactions(o: Ours, time_of=lambda u, k: T0 + k * 100 * DAY):
+    """prep interactions.jsonl for the toy pairs: user u's k-th train item (k = 0, 1, 2) reviewed at
+    time_of(u, k); valid and test pairs at k = 3, 4."""
+    rows = [{"user_idx": u, "item_idx": (u + k) % N_ITEMS, "count": 1,
+             "reviews": [{"text": "r", "timestamp": time_of(u, k)}]} for u in range(N_USERS) for k in range(5)]
+    (o.prep / "interactions.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+
+def write_candidates(path: Path, rows: list) -> Path:
+    path.write_text("user_id,target_id,item_id,answer\n" + "".join(",".join(map(str, r)) + "\n" for r in rows))
+    return path
+
+
+# user 0 ranks I0 > I1 > I2 > I3, user 1 ranks I1 > I3 > I2 > I0 (ScoreModel); X9 is not in the prep
+CANDIDATES = [("U0", "T_A", "I0", 0), ("U0", "T_A", "I1", 1), ("U0", "T_A", "I2", 0), ("U0", "T_A", "X9", 1),
+              ("U1", "T_B", "I0", 0), ("U1", "T_B", "I3", 1),
+              ("U1", "T_C", "I2", 0),                                     # no answer: left out of the average
+              ("", "T_COLD", "I1", 1)]                                    # no model user: the cold-start route
+
+
+def test_recorded_config_and_options():
+    cfg = {**TOY, "valid": "none", "kg": True, "history_days": 700}
+    assert tr.recorded_config(cfg) == {k: v for k, v in cfg.items() if k != "kg"}
+    assert (tr.option({}, "valid"), tr.option(None, "kg"), tr.option({"history_days": 9}, "history_days")) == ("split", True, 9)
+
+
+def test_load_data_without_kg(ours):
+    """kg false (design 5.4): neither the KG nor the aux vectors are read."""
+    (ours.prep / "kg.csv").unlink()
+    ours.write_npz("aux", range(N_ITEMS, N_ITEMS + N_ENTITIES), dim=4)   # would stop a run with the KG
+    data = tr.load_data(ours.inputs(), "cpu", {"kg": False})
+    assert data.counts == {"user_num": 6, "item_num": 8, "entity_num": 8, "node_num": 14, "relation_num": 1}
+    assert data.text_entity_emb[:, 0].tolist() == [float(i) for i in range(8)] and data.kg_edges.shape == (0, 3)
+
+
+def test_history_days_keeps_the_recent_train_pairs(ours):
+    write_interactions(ours)                                            # train items at T0, T0 + 100 d, T0 + 200 d
+    data = tr.load_data(ours.inputs(), "cpu", {"history_days": 150})
+    assert sorted(map(tuple, data.train_cf.tolist())) == sorted((u, (u + k) % N_ITEMS) for u in range(N_USERS)
+                                                                for k in (1, 2))
+    assert data.train_user_dict[0] == [1, 2] and data.ui_mat.nnz == 12
+    (valid, valid_seen), (_, test_seen) = data.valid_set, data.test_set
+    assert valid_seen[0] == [0, 1, 2] and test_seen[0] == [0, 1, 2, 3]   # still every train item left out
+    assert data.notes["history"] == {"days": 150, "latest_review": tr.utc(T0 + 200 * DAY),   # of the train pairs
+                                     "after": tr.utc(T0 + 50 * DAY), "pairs_kept": 12, "pairs_dropped": 6,
+                                     "oldest_kept_review": tr.utc(T0 + 100 * DAY)}
+    assert len(tr.load_data(ours.inputs(), "cpu").train_cf) == 18      # history_days 0: all
+
+
+def test_history_days_needs_review_times(ours):
+    write_interactions(ours, time_of=lambda u, k: None if (u, k) == (3, 1) else T0)
+    with pytest.raises(tr.TrackingError, match=r"학습 쌍 \(사용자 3, 아이템 4\)의 리뷰 시각"):
+        tr.load_data(ours.inputs(), "cpu", {"history_days": 10})
+
+
+def test_split_validation_needs_valid_pairs(ours):
+    (ours.prep / "valid.txt").write_text("".join(f"{u}\n" for u in range(N_USERS)))   # a prep made without a split
+    with pytest.raises(ValueError, match="valid.txt.*비어 있습니다"):
+        tr.load_data(ours.inputs(), "cpu")
+    assert len(tr.load_data(ours.inputs(), "cpu", {"valid": "none"}).train_cf) == 18
+
+
+def test_read_candidates(ours, tmp_path):
+    write_lists(ours)
+    c = tr.read_candidates(write_candidates(tmp_path / "c.csv", CANDIDATES), ours.prep)
+    assert [(t.target_id, t.user_id, t.user, t.items.tolist(), t.answers) for t in c.targets] == [
+        ("T_A", "U0", 0, [0, 1, 2, -1], [0, 1, 0, 1]), ("T_B", "U1", 1, [0, 3], [0, 1]), ("T_C", "U1", 1, [2], [0])]
+    assert c.stats == {"rows": 8, "targets": 3, "targets_without_model_user": 1, "candidates": 7, "unknown_items": 1,
+                       "answers_known": True}
+    ops = tr.read_candidates(write_candidates(tmp_path / "o.csv", [("U0", "T_A", "I0", "")]), ours.prep)
+    assert ops.stats["answers_known"] is False and ops.targets[0].answers == [None]
+
+
+@pytest.mark.parametrize("rows, message", [
+    ([("U9", "T_A", "I0", 1)], "후보 파일의 사용자가 prep에 없습니다: U9"),
+    ([("U0", "T_A", "I0", "yes")], "answer는 1, 0 또는 빈칸"),
+    ([("U0", "T_A", "I0", 1), ("U1", "T_A", "I1", 0)], "T_A의 user_id가 줄마다 다릅니다"),
+    ([("U0", "T_A", "I0", 1), ("U1", "T_B", "I1", "")], "정답이 있는 줄과 없는 줄이 섞여"),
+])
+def test_bad_candidates(ours, tmp_path, rows, message):
+    write_lists(ours)
+    with pytest.raises(tr.TrackingError, match=message):
+        tr.read_candidates(write_candidates(tmp_path / "c.csv", rows), ours.prep)
+
+
+def test_evaluate_candidates_and_scores(ours, tmp_path):
+    """T_A: ranking I0, I1, I2, X9 (no score: last), answers I1 and X9. T_B: I3 before I0, answer I3. T_C has
+    no answer and is left out. Nothing is left out of a ranking as seen."""
+    write_lists(ours)
+    c = tr.read_candidates(write_candidates(tmp_path / "c.csv", CANDIDATES), ours.prep)
+    result = tr.evaluate_candidates(ScoreModel(), c, [1, 2, 4])
+    ndcg2_a = (1 / np.log2(3)) / (1 + 1 / np.log2(3))
+    ndcg4_a = (1 / np.log2(3) + 1 / np.log2(5)) / (1 + 1 / np.log2(3))
+    assert result["recall"].tolist() == pytest.approx([0.5, 0.75, 1.0])
+    assert result["ndcg"].tolist() == pytest.approx([0.5, (ndcg2_a + 1) / 2, (ndcg4_a + 1) / 2])
+
+    tr.write_scores(ScoreModel(), c, tmp_path / "scores.csv")
+    assert (tmp_path / "scores.csv").read_text().splitlines() == [
+        "target_id,user_id,item_id,score", "T_A,U0,I0,5.0", "T_A,U0,I1,4.0", "T_A,U0,I2,3.0", "T_A,U0,X9,",
+        "T_B,U1,I0,1.0", "T_B,U1,I3,3.0", "T_C,U1,I2,2.0"]
+
+
+def run_dir(o: Ours) -> Path:
+    [out] = list((o.domain / "train").iterdir())
+    return out
+
+
+def test_valid_candidates_run(gpu_packages, ours, tmp_path):
+    write_lists(ours)
+    cands = write_candidates(tmp_path / "c2025Q3.csv", CANDIDATES)
+    config = write_config(tmp_path / "toy-cand.json", {**TOY, "valid": "candidates"})
+    assert tr.main(ours.args(config, "--candidates", str(cands))) == 0
+    out = run_dir(ours)
+    assert sorted(p.name for p in out.iterdir()) == ["best.pth", "meta.json", "scores.csv", "tensorboard", "train.log"]
+    meta = json.loads((out / "meta.json").read_text(encoding="utf-8"))
+    assert meta["config"]["valid"] == "candidates" and meta["test"] is None
+    assert list(meta["valid"]) == ["recall@2", "recall@4", "ndcg@2", "ndcg@4"]
+    assert meta["candidates"] == {"file": str(cands), "sha256": mp.file_hash(cands), **tr.read_candidates(cands, ours.prep).stats}
+    assert meta["scores"] == {"file": "scores.csv", "sha256": mp.file_hash(out / "scores.csv")}
+    assert len((out / "scores.csv").read_text().splitlines()) == 1 + 7
+    log = (out / "train.log").read_text(encoding="utf-8")
+    assert eval_lines(out, "valid") == 3 and "best epoch picked on the candidates of" in log
+    assert "best test" not in log and "scores of 7 candidates of 3 targets (c2025Q3.csv) -> scores.csv" in log
+
+
+def test_valid_none_run(gpu_packages, ours, tmp_path):
+    """Run 2 of a quarter (design 5.3): a fixed number of epochs, no validation, the last model; a candidates
+    file without answers (the operational quarter) is scored."""
+    write_lists(ours)
+    (ours.prep / "valid.txt").write_text("".join(f"{u}\n" for u in range(N_USERS)))
+    cands = write_candidates(tmp_path / "c.csv", [(u, t, i, "") for u, t, i, _ in CANDIDATES])
+    config = write_config(tmp_path / "toy-fixed.json", {**TOY, "valid": "none", "epochs": 2})
+    assert tr.main(ours.args(config, "--candidates", str(cands))) == 0
+    out = run_dir(ours)
+    meta = json.loads((out / "meta.json").read_text(encoding="utf-8"))
+    assert (meta["best_epoch"], meta["epochs_run"], meta["valid"], meta["test"]) == (1, 2, None, None)
+    assert len(loss_lines(out)) == 2 and eval_lines(out, "valid") == 0
+    assert "Last Epoch 1" in (out / "train.log").read_text(encoding="utf-8") and (out / "scores.csv").is_file()
+
+
+def test_kg_false_run(gpu_packages, ours, tmp_path):
+    config = write_config(tmp_path / "toy-nokg.json", {**TOY, "kg": False})
+    assert tr.main(ours.args(config)) == 0
+    out = run_dir(ours)
+    state = torch.load(out / "best.pth")
+    assert state["all_embed"].shape == (14, 8) and state["gcn.relation_emb"].shape == (0, 8)   # no aux, no relations
+    meta = json.loads((out / "meta.json").read_text(encoding="utf-8"))
+    assert meta["config"]["kg"] is False and meta["counts"]["entity_num"] == 8
+
+
+def test_history_days_run(gpu_packages, ours, tmp_path):
+    write_interactions(ours)
+    config = write_config(tmp_path / "toy-hist.json", {**TOY, "history_days": 150})
+    assert tr.main(ours.args(config)) == 0
+    meta = json.loads((run_dir(ours) / "meta.json").read_text(encoding="utf-8"))
+    assert meta["config"]["history_days"] == 150 and meta["history"]["pairs_kept"] == 12
+    assert "history_days 150: train pairs with a review after" in (run_dir(ours) / "train.log").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("config, extra, setup, code, message", [
+    ({"valid": "candidates"}, [], None, 2, "--candidates로 후보 파일을 주어야"),
+    ({}, ["--candidates", "nope.csv"], None, 2, "후보 파일이 없습니다"),
+    ({"valid": "candidates"}, ["--candidates", "{c}"], lambda p: write_candidates(p, [("U0", "T", "I0", "")]), 2,
+     "정답이 없는 후보 파일로는 검증할 수 없습니다"),
+    ({}, ["--candidates", "{c}"], lambda p: write_candidates(p, [("U9", "T", "I0", 1)]), 3, "prep에 없습니다: U9"),
+])
+def test_candidate_errors_exit_before_anything_is_written(ours, tmp_path, capsys, config, extra, setup, code, message):
+    write_lists(ours)
+    c = tmp_path / "c.csv"
+    if setup:
+        setup(c)
+    args = ours.args(write_config(tmp_path / "toy.json", {**TOY, **config}), *[x.format(c=c) for x in extra])
+    assert tr.main(args) == code
+    assert message in capsys.readouterr().out
+    assert not (ours.domain / "train").exists()

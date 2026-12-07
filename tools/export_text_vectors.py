@@ -300,7 +300,7 @@ def export(run: Path, examples_arg: str, device: str, log=print, side: Side = IT
     if meta["config"]["text_rho"] == 0 and meta["config"]["align_coef"] == 0:
         raise ee.UsageError("텍스트를 쓰지 않은 학습입니다 (text_rho, align_coef 0): 투영망이 학습되지 않았습니다")
     inputs = ee.load_inputs(run, meta)
-    data = tr.load_data(inputs, device)
+    data = tr.load_data(inputs, device, meta["config"])     # the run's options (kg, history_days) build the same model
     n = data.counts[side.count]
     rows = ee.read_list(inputs.prep_dir / side.list_file, side.idx, n)
     examples = parse_examples(examples_arg, rows, side)
