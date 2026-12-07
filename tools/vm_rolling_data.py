@@ -30,6 +30,9 @@ Writes <out> (default <src's parent>/vehicle_market_v2_<variant>_c<cut>, e.g. ve
     user_context.csv    user_id,text: each user's market context (design 4.2): the market profile text, then the
                         market signals of the 4 quarters up to the user's quarter (market users: the quarter before
                         the cut), one line each
+    cold_context.csv    target_id,text: the same market context, as of the quarter before the cut, for each
+                        target of eval/c<cut>.csv without a model user: tools/vm_cold_profiles.py makes their
+                        profiles from it (design 4.6)
     eval/c<cut>.csv     user_id,target_id,item_id,answer: the candidates of quarter c (design 2.5, the data team's
                         rule: items with a share >= 0.1% in one of the 4 quarters before c, markets that have data
                         in the quarter before c) and whether each grew in c. user_id is the model user that scores
@@ -345,6 +348,10 @@ def make(src_dir: Path, variant: str, cut: str, out: Path) -> dict:
     rows, eval_stats = eval_rows(s.mix, cut, {r["market"] for r in s.mix}, scorer_of)
     previous = "_" + quarter_name(cut_k - 1)
     stand_ins = sum(1 for u, _ in {(u, t) for u, t, _, _ in rows} if u and not u.endswith(previous))
+    # targets without a model user are scored from their market context alone (design 4.6, 5.6)
+    cold_context = {t: contexts.text(USER.fullmatch(t).group(1), quarter_name(cut_k - 1),
+                                     with_profile=variant != "nomkt")
+                    for t in sorted({t for u, t, _, _ in rows if not u})}
 
     # write into a temporary folder, validate, then rename
     tmp = out.parent / f".{out.name}.tmp"
@@ -373,6 +380,10 @@ def make(src_dir: Path, variant: str, cut: str, out: Path) -> dict:
             w = csv.writer(f, lineterminator="\n")
             w.writerow(("user_id", "text"))
             w.writerows(sorted(context_of.items()))
+        with open(tmp / "cold_context.csv", "w", encoding="utf-8", newline="") as f:
+            w = csv.writer(f, lineterminator="\n")
+            w.writerow(("target_id", "text"))
+            w.writerows(cold_context.items())
         with open(tmp / "eval" / f"c{cut}.csv", "w", encoding="utf-8", newline="") as f:
             w = csv.writer(f, lineterminator="\n")
             w.writerow(("user_id", "target_id", "item_id", "answer"))
@@ -390,7 +401,8 @@ def make(src_dir: Path, variant: str, cut: str, out: Path) -> dict:
             "users": {"in_raw": len(items_of), "after_user_filter": len(users), "user_min": USER_MIN},
             "latest_timestamp": None if latest is None else utc(latest) + " UTC", "cut_start": utc(cut_ts) + " UTC",
             "context": {"users": len(context_of), "empty": sum(1 for t in context_of.values() if not t),
-                        "quarters": CONTEXT_QUARTERS, "with_profile": variant != "nomkt"},
+                        "quarters": CONTEXT_QUARTERS, "with_profile": variant != "nomkt",
+                        "cold_targets": len(cold_context), "cold_empty": sum(1 for t in cold_context.values() if not t)},
             "eval": {"file": f"eval/c{cut}.csv", "target_quarter": cut, **eval_stats,
                      **({"stand_in_users": stand_ins} if variant == "qtr" else {})},
             "warnings": sum(w.count for w in report.by_level(vd.WARNING)),

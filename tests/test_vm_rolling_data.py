@@ -140,7 +140,8 @@ def src(tmp_path):
 def test_main_folder(src):
     out = run(src, "main", "2024Q2")
     assert out.name == "vehicle_market_v2_main_c2024q2"
-    assert sorted(p.name for p in out.iterdir()) == ["eval", "raw", "rolling.json", "user_context.csv"]
+    assert sorted(p.name for p in out.iterdir()) == ["cold_context.csv", "eval", "raw", "rolling.json",
+                                                     "user_context.csv"]
     assert not list(out.parent.glob(".*.tmp"))
 
     rows = jsonl(out / "raw" / "interactions.jsonl")
@@ -179,6 +180,25 @@ def test_user_context(src):
                              "- 2023Q4: Market signals this quarter: signal AA 2023Q4.\n"
                              "- 2024Q1: Market signals this quarter: signal AA 2024Q1.")
     assert list(ctx) == ["MKT_AA", "MKT_BB"]
+
+
+def test_cold_context(src):
+    """Design 4.6: the targets without a model user get the market context as of the quarter before the cut."""
+    out = run(src, "main", "2024Q2")
+    assert read_csv(out / "cold_context.csv") == [{"target_id": "MKT_CC_2024Q2", "text": (
+        "Market profile: CC is a test market (2024).\n"
+        "Market signals by quarter:\n"
+        + "".join(f"- {q}: Market signals this quarter: signal CC {q}.\n" for q in QUARTERS[1:5]))[:-1]}]
+    rec = json.loads((out / "rolling.json").read_text(encoding="utf-8"))
+    assert (rec["context"]["cold_targets"], rec["context"]["cold_empty"]) == (1, 0)
+
+    ops = run(src, "ops", "2024Q3")                      # CC has a user here; DD has none (no 2024Q2 data)
+    [dd] = read_csv(ops / "cold_context.csv")
+    assert dd["target_id"] == "MKT_DD_2024Q3" and dd["text"].startswith("Market profile: DD is a test market (2024).\n")
+    assert dd["text"].endswith("- 2024Q2: Market signals this quarter: signal DD 2024Q2.")    # context still there
+
+    nomkt = run(src, "nomkt", "2024Q2")
+    assert read_csv(nomkt / "cold_context.csv")[0]["text"].startswith("Market signals by quarter:\n")
 
 
 def test_context_profile_outside_the_window():
