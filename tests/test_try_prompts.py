@@ -139,3 +139,18 @@ def test_errors_write_no_trial(st, capsys, change, args, code, message):
     assert trial(st, *args) == code
     assert message in capsys.readouterr().out
     assert not (st.domain / "prompt_trial").exists()
+
+
+def test_domain_file_option(st):
+    """vehicle_market rolling design 3.4: prompts/<name>.json instead of the folder's own name."""
+    shared = {**TOY_PROMPTS, "item": "Shared item prompt."}
+    (st.prompts / "shared.json").write_text(json.dumps(shared), encoding="utf-8")
+    assert trial(st, "--n", "1", "--domain-file", "shared") == 0
+    meta = read_json(only_trial(st) / "meta.json")
+    assert meta["prompts"] == shared and meta["prompts_file"] == "shared.json"
+
+
+def test_bad_domain_file_name_is_a_config_error(st, capsys):
+    assert trial(st, "--n", "1", "--domain-file", "_sample") == 2
+    assert "도메인 파일 이름" in capsys.readouterr().out
+    assert not (st.domain / "prompt_trial").exists()

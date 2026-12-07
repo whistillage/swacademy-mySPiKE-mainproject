@@ -321,3 +321,21 @@ def test_korean_shares(tmp_path):
     assert reviews == pytest.approx(3 / 29) and names == 0.0      # broken lines are left to the validation
     write_raw(raw, {"interactions.jsonl": korean_reviews(1 / 30)})
     assert rp.korean_shares(raw)[0] < rp.KOREAN_SHARE             # a few Korean reviews do not stop it
+
+
+# ---------------------------------------------------------------- --domain-file (vehicle_market rolling design 3.4)
+
+def test_domain_file_option_runs_through(shop, capsys):
+    (shop.prompts / "shop.json").rename(shop.prompts / "shared.json")
+    assert shop.cli() == rp.EXIT_CHECK                                       # prompts/shop.json is gone
+    assert shop.cli("--domain-file", "shared") == rp.EXIT_SERVER_ON
+    shop.server_off()
+    assert shop.cli("--domain-file", "shared") == 0
+    [profile] = (shop.domain / "profile").iterdir()
+    assert read_json(profile / "meta.json")["prompts_file"] == "shared.json"
+
+
+def test_bad_domain_file_name_stops_the_check(shop, capsys):
+    assert shop.cli("--domain-file", "Shared") == rp.EXIT_CHECK
+    assert "도메인 파일 이름" in capsys.readouterr().out
+    assert shop.made() == []

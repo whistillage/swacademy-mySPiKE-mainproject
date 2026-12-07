@@ -1,6 +1,7 @@
 """Try a domain file's prompts on a few entities before the full LLM run (generalization design chapter 6).
 
     python try_prompts.py data/<domain> --prep v1 [--config configs/profile/qwen3-4b.json] [--n 10] [--seed 0]
+                          [--domain-file NAME]
 
 Picks n items, n aux and n users at random (--seed) and asks the running llama-server (or the Claude API, with
 a Claude config) for their LLM profiles through make_profiles.py's own code: the same raw profile texts,
@@ -43,6 +44,11 @@ class Trial:
     config_path: Path
     n: int
     seed: int
+    domain_file: str | None = None    # make_profiles.py --domain-file: prompts/<domain_file>.json
+
+    @property
+    def prompts_name(self) -> str:
+        return self.domain_file or self.domain_dir.name
 
     @property
     def prep_dir(self) -> Path:
@@ -229,6 +235,8 @@ async def run_trial(trial: Trial, settings: mp.Settings, prompts: dict, prep: mp
             "items_for_inputs": [prep.item_ids[e.idx] for e in by_kind["item"] if not e.picked],
             "stats": stats, "env": {**mp.git_info(), **mp.llm_package_version(s), "server": server},
             "started": started, "finished": mp.now()}
+    if trial.domain_file:
+        meta["prompts_file"] = f"{trial.domain_file}.json"
     (out / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     (out / "trial.md").write_text(trial_md(trial, prep, prompts, word, by_kind, stats, server, started),
                                   encoding="utf-8")
@@ -244,8 +252,9 @@ def parse_args(argv=None) -> Trial:
     a.add_argument("--config", type=Path, default=DEFAULT_CONFIG, help="profile config (default qwen3-4b.json)")
     a.add_argument("--n", type=int, default=10, help="entities of each kind (default 10)")
     a.add_argument("--seed", type=int, default=0, help="seed for picking them (default 0)")
+    a.add_argument("--domain-file", help="read prompts/<NAME>.json instead of the domain folder's own name")
     n = a.parse_args(argv)
-    return Trial(n.domain_dir, n.prep, n.config, n.n, n.seed)
+    return Trial(n.domain_dir, n.prep, n.config, n.n, n.seed, n.domain_file)
 
 
 def main(argv=None) -> int:
@@ -257,7 +266,10 @@ def main(argv=None) -> int:
         if not (trial.prep_dir / "meta.json").is_file():
             raise ValueError(f"prep 폴더가 없거나 meta.json이 없습니다: {trial.prep_dir}")
         mp.require_llm_package(settings)
-        prompts = mp.load_prompts(trial.domain_dir.name)
+        if trial.domain_file is not None and not mp.DOMAIN_FILE_NAME.fullmatch(trial.domain_file):
+            raise ValueError(f"도메인 파일 이름은 영어 소문자, 숫자, '_'만 쓰고 '_'로 시작하지 않아야 합니다: "
+                             f"{trial.domain_file}")
+        prompts = mp.load_prompts(trial.prompts_name)
     except ValueError as e:
         print(f"설정 오류: {e}")
         return 2

@@ -89,6 +89,9 @@ AT_LEAST_1 = ("aux_item_cap", "user_item_cap",          # an aux / user profile 
 USER_REVIEW_MODES = ("all",)
 
 METHOD_NAME = re.compile(r"[a-z0-9-]+")   # design 8.1: '_' separates prep version and method
+# vehicle_market rolling design 3.4: --domain-file <name> reads prompts/<name>.json instead of the folder's own
+# name (many derived folders share one file). The folder name rule; a leading '_' would pick _sample.json.
+DOMAIN_FILE_NAME = re.compile(r"[a-z0-9][a-z0-9_]*")
 ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 # Design 6.7: a config with "backend": "claude" asks the Claude API instead of llama-server. It has its own
@@ -1167,14 +1170,22 @@ def open_meta(run: "Run") -> dict:
     (design chapter 10): a new prep version gets a new folder; the same version must not change."""
     prep_hash = file_hash(run.prep_dir / "meta.json")
     path = run.out_dir / "meta.json"
+    prompts_file = f"{run.domain_file}.json" if run.domain_file else None   # recorded only with --domain-file
     if not path.exists():
-        return {"domain": run.domain_dir.name, "prep_version": run.prep_version, "prep_meta_sha256": prep_hash,
+        meta = {"domain": run.domain_dir.name, "prep_version": run.prep_version, "prep_meta_sha256": prep_hash,
                 "config_file": run.config_path.name, "stages": {}}
+        if prompts_file:
+            meta["prompts_file"] = prompts_file
+        return meta
     with open(path, encoding="utf-8") as f:
         meta = json.load(f)
     if meta.get("prep_meta_sha256") != prep_hash:
         raise TrackingError(f"prep이 바뀌었습니다: {run.prep_dir / 'meta.json'}의 해시가 {path}의 기록과 다릅니다. "
                             f"새 prep이면 새 버전으로 만들고 그 버전으로 실행하세요")
+    if meta.get("prompts_file") != prompts_file:
+        recorded = meta.get("prompts_file") or f"{run.domain_dir.name}.json (폴더 이름)"
+        raise TrackingError(f"도메인 파일이 기록과 다릅니다: 기록 {recorded}, 지금 {prompts_file or f'{run.domain_dir.name}.json (폴더 이름)'}. "
+                            f"같은 프로필 폴더는 같은 도메인 파일로 이어서 만듭니다")
     return meta
 
 
@@ -1350,7 +1361,7 @@ def run_raw_from_item_llm(run: "Run", stage: str, output_file: Path, prep_inputs
 def run_aux_raw(run: "Run"):
     """Stage aux_raw: prep + llm/item_llm_profiles.jsonl -> raw/aux_raw_profiles.jsonl (design 5.2, 5.3).
     The head sentence takes aux_items_word from the domain file (generalization design 4.1)."""
-    word = aux_items_word(load_prompts(run.domain_dir.name))
+    word = aux_items_word(load_prompts(run.prompts_name))
     domain_file = {} if word == DEFAULT_AUX_ITEMS_WORD else {AUX_ITEMS_WORD: word}
 
     def build(prep: Prep, item_profiles: list):
@@ -1570,7 +1581,7 @@ async def run_llm_stage(run: "Run", stage: str, http_client=None, sleep=asyncio.
 
     raw_hash = finished_source(meta, source, raw_path)
     config = stage_config(stage, run.settings)
-    prompt = load_prompts(run.domain_dir.name)[kind]
+    prompt = load_prompts(run.prompts_name)[kind]
     inputs = {f"raw/{raw_path.name}": raw_hash}
     record = meta["stages"].get(stage)
 
@@ -1678,6 +1689,11 @@ class Run:
     config_path: Path
     stage: str
     settings: Settings
+    domain_file: str | None = None    # --domain-file: prompts/<domain_file>.json instead of the folder name
+
+    @property
+    def prompts_name(self) -> str:
+        return self.domain_file or self.domain_dir.name
 
     @property
     def method(self) -> str:
@@ -1700,6 +1716,8 @@ def check_run(run: Run):
         raise ValueError(f"설정 파일 이름은 영어 소문자, 숫자, '-'만 쓸 수 있습니다: {run.config_path.name}")
     if not (run.prep_dir / "meta.json").is_file():
         raise ValueError(f"prep 폴더가 없거나 meta.json이 없습니다: {run.prep_dir}")
+    if run.domain_file is not None and not DOMAIN_FILE_NAME.fullmatch(run.domain_file):
+        raise ValueError(f"도메인 파일 이름은 영어 소문자, 숫자, '_'만 쓰고 '_'로 시작하지 않아야 합니다: {run.domain_file}")
     stages = ALL_STAGES if run.stage == "all" else (run.stage,)   # all: everything checked before the first stage
     missing = [stage for stage in stages if stage not in STAGE_RUNNERS]
     if missing:
@@ -1707,7 +1725,7 @@ def check_run(run: Run):
     if any(stage in LLM_STAGES for stage in stages):
         require_llm_package(run.settings)
     if any(stage in LLM_STAGES or stage == "aux_raw" for stage in stages):   # aux_raw: aux_items_word (generalization 4.1)
-        load_prompts(run.domain_dir.name)
+        load_prompts(run.prompts_name)
 
 
 # ---------------------------------------------------------------- driver
@@ -1719,6 +1737,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--prep", required=True, help="prep version to read, e.g. v1")
     p.add_argument("--config", required=True, type=Path, help="configs/profile/<method>.json")
     p.add_argument("--stage", required=True, choices=STAGES)
+    p.add_argument("--domain-file", help="read prompts/<NAME>.json instead of the domain folder's own name")
     return p.parse_args(argv)
 
 
@@ -1730,7 +1749,7 @@ def main(argv=None) -> int:
     a = parse_args(argv)
     try:
         run = Run(domain_dir=a.domain_dir, prep_version=a.prep, config_path=a.config, stage=a.stage,
-                  settings=load_settings(a.config))
+                  settings=load_settings(a.config), domain_file=a.domain_file)
         check_run(run)
     except ValueError as e:
         print(f"설정 오류: {e}")

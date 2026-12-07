@@ -441,3 +441,37 @@ def test_real_book_write(tmp_path):
     meta = json.loads((out / "meta.json").read_text(encoding="utf-8"))
     assert meta["node_ranges"] == {"item": [0, 8474], "aux": [8475, 31804]}
     assert meta["stats"]["split_pairs"] == {"train": 115_376, "valid": 20_686, "test": 33_211}
+
+
+# ---------------------------------------------------------------- --no-split (vehicle_market rolling design 3.4)
+
+def test_no_split_config_and_cli(tmp_path):
+    config(tmp_path, split=None, user_min_interactions=1).check()           # no valid / test: one item is enough
+    with pytest.raises(ValueError):
+        config(tmp_path, split=None, user_min_interactions=0).check()
+    assert pp.parse_args(["data/x", "--version", "v1", "--no-split"]).split is None
+    with pytest.raises(SystemExit):
+        pp.parse_args(["data/x", "--version", "v1", "--no-split", "--split", "0.8", "0.1", "0.1"])
+
+
+def test_no_split_puts_everything_in_train(tmp_path):
+    domain = small_domain(tmp_path)
+    state = pp.preprocess(config(domain, split=None, user_min_interactions=3))
+    out = domain / "prep" / "v1"
+    lines = {part: (out / f"{part}.txt").read_text(encoding="utf-8").splitlines() for part in ("train", "valid", "test")}
+    assert lines["train"] == ["0 0 1 2 3", "1 0 1 2", "2 1 2 3"]            # every item of every user
+    assert lines["valid"] == lines["test"] == ["0", "1", "2"]                # one line per user, no item
+    meta = json.loads((out / "meta.json").read_text(encoding="utf-8"))
+    assert meta["config"]["split"] is None
+    assert meta["stats"]["split_pairs"] == {"train": 10, "valid": 0, "test": 0}
+    assert state.split["U1"] == {"test": [], "valid": [], "train": ["I1", "I2", "I3", "I4"]}
+
+
+def test_no_split_leaves_the_rest_as_it_was(tmp_path):
+    """Only [6] differs: the same lists, KG and interactions as with a split."""
+    a = pp.preprocess(config(small_domain(tmp_path / "a"), user_min_interactions=3))
+    b = pp.preprocess(config(small_domain(tmp_path / "b"), split=None, user_min_interactions=3))
+    assert (a.ids, a.kg, a.pairs, a.items, a.auxs) == (b.ids, b.kg, b.pairs, b.items, b.auxs)
+    for name in ("user_list.csv", "item_list.csv", "aux_list.csv", "relation_list.csv", "kg.csv", "interactions.jsonl"):
+        assert (tmp_path / "a" / "dom" / "prep" / "v1" / name).read_bytes() == \
+               (tmp_path / "b" / "dom" / "prep" / "v1" / name).read_bytes()

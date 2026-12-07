@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -1265,3 +1266,46 @@ def test_git_info_in_repo():
 def test_percentiles():
     assert mp.percentiles([5]) == {"median": 5, "p90": 5, "p99": 5, "max": 5}
     assert mp.percentiles(list(range(1, 101))) == {"median": 50, "p90": 90, "p99": 99, "max": 100}
+
+
+# ---------------------------------------------------------------- --domain-file (vehicle_market rolling design 3.4)
+
+def test_domain_file_reads_another_prompts_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(mp, "PROMPTS_DIR", tmp_path / "prompts")
+    write_config(tmp_path / "prompts" / "shared.json", GOOD_PROMPTS)          # no toy.json
+    run = make_run(make_domain(tmp_path), tmp_path / "qwen3-4b.json", stage="all")
+    with pytest.raises(ValueError, match="프롬프트 파일이 없습니다"):
+        mp.check_run(run)
+    run = replace(run, domain_file="shared")
+    assert run.prompts_name == "shared"
+    mp.check_run(run)
+
+
+@pytest.mark.parametrize("name", ["_sample", "Shared", "shared.json", "a-b", ""])
+def test_bad_domain_file_name(tmp_path, monkeypatch, name):
+    monkeypatch.setitem(mp.STAGE_RUNNERS, "item_raw", lambda run: None)
+    run = replace(make_run(make_domain(tmp_path), tmp_path / "qwen3-4b.json"), domain_file=name)
+    with pytest.raises(ValueError, match="도메인 파일 이름"):
+        mp.check_run(run)
+
+
+def test_domain_file_is_recorded_and_must_stay_the_same(tmp_path):
+    domain = make_domain(tmp_path)
+    run = replace(make_run(domain, tmp_path / "qwen3-4b.json"), domain_file="shared")
+    meta = mp.open_meta(run)
+    assert meta["prompts_file"] == "shared.json"
+    assert "prompts_file" not in mp.open_meta(replace(run, domain_file=None))   # recorded only with the option
+    run.out_dir.mkdir(parents=True)
+    (run.out_dir / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    assert mp.open_meta(run) == meta
+    for other in ("other", None):
+        with pytest.raises(mp.TrackingError, match="도메인 파일이 기록과 다릅니다"):
+            mp.open_meta(replace(run, domain_file=other))
+
+
+def test_main_takes_the_domain_file_option(recorded_stages, tmp_path):
+    argv, called, _ = recorded_stages
+    (tmp_path / "prompts" / "toy.json").rename(tmp_path / "prompts" / "shared.json")
+    assert mp.main(argv) == 2                                                  # toy.json is gone
+    assert mp.main(argv + ["--domain-file", "shared"]) == 0
+    assert called == list(mp.ALL_STAGES)

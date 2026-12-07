@@ -3,7 +3,7 @@
     python run_pipeline.py data/<domain> [--prep v1]
         [--profile-config configs/profile/qwen3-4b.json]
         [--embedding-config configs/embedding/simcse-roberta-large.json]
-        [--train-config configs/train/spike.json] [--device cuda]
+        [--train-config configs/train/spike.json] [--device cuda] [--domain-file NAME]
 
 A new domain needs only data/<domain>/raw/ (the 5 spec files) and prompts/<domain>.json; every argument
 has a default. Steps (design 5.2), each skipped when it is already done:
@@ -70,10 +70,15 @@ class Pipeline:
     embedding_config: Path
     train_config: Path
     device: str
+    domain_file: str | None = None    # make_profiles.py --domain-file: prompts/<domain_file>.json
 
     @property
     def domain(self) -> str:
         return self.domain_dir.name
+
+    @property
+    def prompts_name(self) -> str:
+        return self.domain_file or self.domain
 
     @property
     def raw_dir(self) -> Path:
@@ -144,7 +149,9 @@ def check(p: Pipeline) -> mp.Settings:
     missing = [name for name in PACKAGES if importlib.util.find_spec(name) is None]
     if missing:
         raise ValueError(f"패키지가 없습니다: {', '.join(missing)} (pip install -r requirements.txt -r requirements-gpu.txt)")
-    prompts = mp.load_prompts(p.domain)
+    if p.domain_file is not None and not mp.DOMAIN_FILE_NAME.fullmatch(p.domain_file):
+        raise ValueError(f"도메인 파일 이름은 영어 소문자, 숫자, '_'만 쓰고 '_'로 시작하지 않아야 합니다: {p.domain_file}")
+    prompts = mp.load_prompts(p.prompts_name)
     settings = checked_config(p.profile_config, mp.load_settings)
     try:
         mp.require_llm_package(settings)    # the Claude API: anthropic and the key (LLM profile design 6.7)
@@ -256,8 +263,10 @@ def parse_args(argv=None) -> Pipeline:
     a.add_argument("--embedding-config", type=Path, default=DEFAULT_EMBEDDING_CONFIG)
     a.add_argument("--train-config", type=Path, default=DEFAULT_TRAIN_CONFIG)
     a.add_argument("--device", default="cuda", help="training device, cuda or cpu (default cuda)")
+    a.add_argument("--domain-file", help="read prompts/<NAME>.json instead of the domain folder's own name")
     n = a.parse_args(argv)
-    return Pipeline(n.domain_dir, n.prep, n.profile_config, n.embedding_config, n.train_config, n.device)
+    return Pipeline(n.domain_dir, n.prep, n.profile_config, n.embedding_config, n.train_config, n.device,
+                    n.domain_file)
 
 
 def main(argv=None) -> int:
@@ -275,7 +284,8 @@ def main(argv=None) -> int:
         return stopped("전처리", code)
 
     say(f"(2) 프로필: {p.domain_dir / 'profile' / p.profile_version}")
-    code = mp.main([str(p.domain_dir), "--prep", p.prep, "--config", str(p.profile_config), "--stage", "all"])
+    code = mp.main([str(p.domain_dir), "--prep", p.prep, "--config", str(p.profile_config), "--stage", "all"]
+                   + (["--domain-file", p.domain_file] if p.domain_file else []))
     if code:
         return stopped("프로필", code)
 
