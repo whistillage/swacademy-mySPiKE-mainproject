@@ -15,7 +15,9 @@ design 3.3, and in (ga) the markets without an earlier user, 3.2), scored two wa
     similar   the --neighbors users whose market context vectors (vm_cold_profiles.py) are the most similar to the
               target's (cosine), one user per market (its latest quarter's, for the market x quarter users of
               (ga)); their trained vectors averaged, then the dot product with the trained item vectors, as the
-              model scores (SPiKE.rating). The number is fixed, not picked on an evaluation quarter.
+              model scores (SPiKE.rating). The number is fixed, not picked on an evaluation quarter. A target
+              whose market context is empty (cold_context.csv; vm_cold_profiles.py --empty-context, nomkt) has
+              nothing to compare and gets no similar score.
 A candidate item the prep does not have gets no score: the data team's scorer ranks it last.
 Writes <run>/cold_scores.csv (target_id,method,item_id,score; the score empty for such an item) and
 <run>/cold_scores.json (inputs, each target's neighbors, counts).
@@ -202,7 +204,9 @@ def cold_scores(run: Path, device: str, neighbors: int = NEIGHBORS, log=print) -
     if targets and not pool:
         methods["similar"] = {"status": "skipped", "reason": "시장 문맥 벡터가 있는 사용자가 없습니다"}
     else:
-        missing = sorted(set(targets) - set(cold_ids))
+        no_context = {t for t, text in cp.read_context(inputs.domain_dir / cp.CONTEXT_FILE, empty_ok=True)
+                      if not text.strip() and t in targets}           # nothing to compare: no similar score
+        missing = sorted(set(targets) - set(cold_ids) - no_context)
         if missing:
             raise mp.TrackingError(f"시장 문맥 벡터가 없는 대상이 있습니다: {', '.join(missing[:5])}")
         unit = lambda x: x / np.maximum(np.linalg.norm(x, axis=1, keepdims=True), 1e-12)
@@ -211,15 +215,19 @@ def cold_scores(run: Path, device: str, neighbors: int = NEIGHBORS, log=print) -
         user_row = {u: k for k, u in enumerate(user_ids)}
         scores["similar"] = {}
         for t in targets:
+            if t in no_context:
+                continue
             sim = pool_vec @ unit(cold_vec[[target_row[t]]].astype(np.float64))[0]
             best = sorted(range(len(pool)), key=lambda k: (-sim[k], pool[k]))[:neighbors]
             neighbors_of[t] = [{"user_id": pool[k], "cosine": round(float(sim[k]), 6)} for k in best]
             average = users[[user_row[pool[k]] for k in best]].mean(axis=0)
             scores["similar"][t] = items @ average
         methods["similar"] = {"status": "done", "neighbors": neighbors, "pool_users": len(pool),
-                              "pool": "시장마다 사용자 하나 (분기 사용자면 가장 늦은 분기), 시장 문맥 벡터가 있는 사용자"}
+                              "pool": "시장마다 사용자 하나 (분기 사용자면 가장 늦은 분기), 시장 문맥 벡터가 있는 사용자",
+                              "no_context": sorted(no_context)}
 
-    rows = [(t, method, item, "" if item not in item_idx else repr(float(scores[method][t][item_idx[item]])))
+    rows = [(t, method, item, "" if item not in item_idx or t not in scores[method]
+             else repr(float(scores[method][t][item_idx[item]])))
             for t, candidates in targets.items() for method in METHODS if method in scores for item in candidates]
     write_csv(run / COLD_SCORES, ("target_id", "method", "item_id", "score"), rows)
     record = {

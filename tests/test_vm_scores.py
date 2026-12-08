@@ -198,6 +198,26 @@ def test_a_cold_target_without_vectors(toy, capsys):
     assert "콜드 스타트 프로필 벡터가 없는 대상이 있습니다: MKT_YY_2025Q4" in capsys.readouterr().out
 
 
+def test_a_cold_target_with_an_empty_context_has_no_similar_score(toy, capsys):
+    """vm_cold_profiles.py --empty-context (nomkt): the profile vector is there, the context vector is not."""
+    run = toy.train()
+    save_npz(toy.folder / "cold_context_embeddings.npz", ["MKT_XX_2025Q4"], [CONTEXT_VECTORS["MKT_XX_2025Q4"]])
+    toy.write_record()
+    assert cold(run) == 3                                   # YY's context is not empty: its vector must be there
+    assert "시장 문맥 벡터가 없는 대상이 있습니다: MKT_YY_2025Q4" in capsys.readouterr().out
+
+    write_rows(toy.domain / "cold_context.csv", ("target_id", "text"),
+               [("MKT_XX_2025Q4", COLD_CONTEXT["MKT_XX_2025Q4"]), ("MKT_YY_2025Q4", "")])
+    toy.write_record()
+    assert cold(run) == 0
+    score = {(r["target_id"], r["method"], r["item_id"]): r["score"] for r in read_rows(run / vs.COLD_SCORES)}
+    assert score[("MKT_YY_2025Q4", "similar", "I6")] == score[("MKT_YY_2025Q4", "similar", "I7")] == ""
+    assert score[("MKT_YY_2025Q4", "text", "I6")] and score[("MKT_XX_2025Q4", "similar", "I4")]
+    record = json.loads((run / vs.COLD_RECORD).read_text(encoding="utf-8"))
+    assert record["methods"]["similar"]["no_context"] == ["MKT_YY_2025Q4"]
+    assert list(record["neighbors"]) == ["MKT_XX_2025Q4"]
+
+
 def test_collect(toy, tmp_path):
     run = toy.train()
     assert cold(run) == 0
