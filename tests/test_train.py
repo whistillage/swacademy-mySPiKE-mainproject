@@ -54,6 +54,12 @@ def test_repo_e230_config_keeps_the_model_after_epoch_230():
     assert [e for e in range(cfg["epochs"]) if e % cfg["eval_step"] == 0] == [0, 230]
 
 
+def test_repo_seed2021_config_differs_only_in_the_seed():
+    """Step 7 (supplement v2): the same run with another training seed, to see how much one setting moves between
+    runs (data split, profiles and text vectors stay the same)."""
+    assert tr.load_config(ROOT / "configs" / "train" / "spike-seed2021.json") == {**AUTHOR_BOOK, "seed": 2021}
+
+
 def test_repo_small_config_differs_only_in_batch_and_mask_size():
     """Step 7-5 (supply, about 200 train pairs): batches of 32 instead of one batch per epoch, and the KG edges
     masked per step cut to the share the authors' 256 is of book's sampled edges."""
