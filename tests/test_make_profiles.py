@@ -184,7 +184,7 @@ def test_repo_domain_files_declare_their_language():
     assert all(mp.input_language(mp.load_prompts(d)) == "en"
                for d in ("book", "interior_dining_v3", "interior_dining_v3_holdout200", "interior_dining_v4a",
                          "interior_dining_v4b", "interior_room_v1", "interior_room_v4a", "interior_room_v4b",
-                         "supplement_v1", "poetry_v1", "poetry_v2"))
+                         "supplement_v1", "supplement_v2", "poetry_v1", "poetry_v2"))
 
 
 @pytest.mark.parametrize("data, message", [
