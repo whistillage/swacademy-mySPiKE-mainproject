@@ -45,6 +45,15 @@ def test_repo_layer3_config_differs_only_in_the_layer_count():
     assert tr.load_config(ROOT / "configs" / "train" / "spike-layer3.json") == {**AUTHOR_BOOK, "layer_num": 3}
 
 
+def test_repo_e230_config_keeps_the_model_after_epoch_230():
+    """Step 7 (dining holdout200 at the epoch of the full v3 run 20261202-161604_spike, best epoch 230): 231
+    epochs and a valid evaluation only at epochs 0 and 230, so the kept model is the one after epoch 230 and
+    test is still scored (the export tools check the vectors against it)."""
+    cfg = tr.load_config(ROOT / "configs" / "train" / "spike-e230.json")
+    assert cfg == {**AUTHOR_BOOK, "epochs": 231, "eval_step": 230}
+    assert [e for e in range(cfg["epochs"]) if e % cfg["eval_step"] == 0] == [0, 230]
+
+
 def test_repo_small_config_differs_only_in_batch_and_mask_size():
     """Step 7-5 (supply, about 200 train pairs): batches of 32 instead of one batch per epoch, and the KG edges
     masked per step cut to the share the authors' 256 is of book's sampled edges."""
