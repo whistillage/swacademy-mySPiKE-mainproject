@@ -27,6 +27,7 @@ mySPiKE/
         ├── raw/            data team submission (the 5 spec files only)
         ├── DATA_CARD.md    notes from the data team, if any (outside raw/)
         ├── holdout_manifest.json, holdout_item_ids.txt   a copy with items taken out (tools/holdout_items.py)
+        ├── photo/<ver>/    product photo texts from the data team, if any (tools/fit_photo_projector.py)
         ├── prep/<ver>/     preprocessing output
         ├── profile/<ver>_<method>/   profiles (Step 3) + embeddings (Step 4)
         │   ├── raw/        item_raw_profiles.jsonl ...
@@ -39,7 +40,8 @@ mySPiKE/
             ├── meta.json, train.log, best.pth, tensorboard/
             ├── export/     final user / item vectors + the serving bundle files (tools/export_embeddings.py)
             ├── export_text/  projected item text vectors, projection, profile prompt (tools/export_text_vectors.py)
-            └── export_text_user/  the same for users (tools/export_text_vectors.py --entity user)
+            ├── export_text_user/  the same for users (tools/export_text_vectors.py --entity user)
+            └── export_photo/  projected photo texts of eval items, the projector (tools/fit_photo_projector.py)
 ```
 
 ## 환경
@@ -52,7 +54,7 @@ Python 3.10 이상. 패키지 파일은 두 개다: `requirements.txt`(가벼운
 | `make_profiles.py`의 LLM 단계(`item_llm`, `aux_llm`, `user_llm`) | `openai` (`requirements.txt`) + llama.cpp 서버 (아래 「LLM 서버」), 또는 Claude 설정이면 `anthropic` + API 키 (아래 「Claude API」) |
 | `make_embeddings.py`, `tools/check_author_embeddings.py` | `torch`, `transformers`, `numpy` (`requirements-gpu.txt`) |
 | `train.py`, `tools/export_embeddings.py` | `torch`, `torch_geometric`, `torch_scatter`, `scipy`, `numpy`, `tensorboard` (`requirements-gpu.txt`) |
-| `tools/export_text_vectors.py` | 위 줄 + `transformers` (`requirements-gpu.txt`) |
+| `tools/export_text_vectors.py`, `tools/fit_photo_projector.py` | 위 줄 + `transformers` (`requirements-gpu.txt`) |
 | `tools/project_text.py` (저장소 없이 혼자 돈다) | `torch`, `transformers`, `numpy` |
 | `run_pipeline.py` | 위 모두 (`requirements.txt` + `requirements-gpu.txt`). 시작 전에 8개 패키지를 한 번에 확인한다 |
 | `try_prompts.py` | `openai` + llama.cpp 서버, 또는 `anthropic` + API 키 |
@@ -280,6 +282,18 @@ python tools/export_text_vectors.py data/<domain>/train/<YYYYMMDD-HHMMSS>_spike 
 python tools/project_text.py <export_text>/text_proj_item.npz profiles.jsonl out     # 사용자 글은 text_proj_user.npz
 #   profiles.jsonl: 한 줄에 {"id": ..., "text": ...} 하나. 출력: out.f32 (float32 [개수, 64]), out_ids.txt
 #   인코더는 가중치 파일에 적힌 Hugging Face 모델·revision을 받아 sha256을 확인한 뒤 쓴다
+
+# 사진 글 투영기: train 사진 글 -> 학습된 상품 벡터(export/item_emb.f32)로 맞추고, eval 사진 글을 투영 (export/가 먼저 있어야 한다)
+python tools/fit_photo_projector.py data/<domain>/train/<YYYYMMDD-HHMMSS>_spike --photo data/<domain>/photo/<ver>
+#   사진 글 폴더: train_ids.txt, eval_ids.txt, excluded_from_training_ids.txt, train/photo_run<k>.jsonl, eval/photo_run<k>.jsonl
+#     ({"item_id", "text"} 한 줄에 하나, ids 파일 순서). train 상품은 eval, excluded와 겹치면 안 되고 학습 모델에 있어야 한다
+#   글 벡터 = 학습 임베딩과 같은 인코더 설정. 투영기 = v = W·x + b, ridge 회귀 (글 하나와 그 상품의 학습 벡터가 한 쌍)
+#   alpha는 train 상품을 5묶음으로 나눈 교차 검증으로 고른다 (한 상품의 글은 한 묶음). eval 글은 맞춘 뒤 투영만 한다
+#   출력: <학습 폴더>/export_photo/
+#     eval_photo_run<k>.f32: float32 little-endian, 행 우선 [eval 상품 수, 64]. eval_ids.txt: n번째 줄 = n번째 행의 item_id
+#     photo_proj.npz: w, b, alpha + 인코더 설정. manifest.json: 교차 검증 표와 점수, 입력 해시, 확인 결과, 파일 해시
+#   학습 벡터와 같은 공간 (user_emb와 내적, item_emb와 코사인). ridge가 길이를 줄이므로 실제 상품과 섞어 내적 순위를 내면 불리하다
+#   종료 코드: 0 성공 / 2 사용 오류 (export/ 없음, 이미 있음, 사진 글 폴더 오류, 인코더 없음) / 3 추적 오류 (export/ 바뀜, alpha가 격자 끝)
 
 # 저자 book 데이터 -> 명세 형식 5개 파일 (data/book/raw/)
 python tools/convert_book.py ../SPiKE/spike/datasets/kg/amazon-book_kg data/book/raw
