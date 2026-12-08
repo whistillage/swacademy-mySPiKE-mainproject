@@ -56,7 +56,12 @@ Python 3.10 이상. 패키지 파일은 두 개다: `requirements.txt`(가벼운
 | `tools/project_text.py` (저장소 없이 혼자 돈다) | `torch`, `transformers`, `numpy` |
 | `run_pipeline.py` | 위 모두 (`requirements.txt` + `requirements-gpu.txt`). 시작 전에 8개 패키지를 한 번에 확인한다 |
 | `try_prompts.py` | `openai` + llama.cpp 서버, 또는 `anthropic` + API 키 |
-| 테스트 (`pytest`) | `pytest`, `numpy` (`requirements.txt`). torch가 없으면 인코더·학습 테스트는 건너뛴다 |
+| `tools/vm_rolling_data.py`, `tools/vm_future_check.py` (Step 7 vehicle_market) | 없음 (표준 라이브러리만) |
+| `tools/vm_cold_profiles.py` | `anthropic` + API 키 (프로필), `torch`, `transformers`, `numpy` (인코더) |
+| `tools/vm_scores.py` | `train.py`와 같음 |
+| `tools/vm_rolling_run.py` | 위 모두 + 아래 채점 가상 환경 |
+| `tools/vm_score_eval.py` | 구축팀 코드용 가상 환경 `~/venvs/vm_eval`: `pandas`, `numpy`, `pyyaml`, `python-dotenv`, `pycountry`, `requests`. 학습 환경에는 넣지 않는다 |
+| 테스트 (`pytest`) | `pytest`, `numpy` (`requirements.txt`). torch가 없으면 인코더·학습 테스트는 건너뛴다. `tests/test_vm_score_eval.py`는 채점 가상 환경과 구축팀 자료가 있을 때만 돈다 |
 
 - `torch`는 GPU에 맞는 빌드를 먼저 설치한다 (사용: 2.7.1+cu128). `torch_scatter`는 그 torch·CUDA 버전용 휠을 PyG 휠 저장소(data.pyg.org/whl)에서 받는다 (사용: 2.1.2+pt27cu128).
 - 테스트: 가상환경을 만들고 `pip install -r requirements.txt` 후 `pytest`. LLM 단계 테스트는 가짜 서버를 쓰므로 실제 서버가 없어도 된다.
@@ -290,6 +295,18 @@ python tools/holdout_items.py data/<domain> ids.txt data/<새 도메인>
 #   출력: data/<새 도메인>/raw/ + holdout_item_ids.txt + holdout_manifest.json (원본·출력 해시, 뺀 것, 전처리가 더 뺄 사용자 수)
 #   새 도메인은 다른 도메인과 같이 prompts/<새 도메인>.json을 두고 run_pipeline.py로 돌린다
 #   종료 코드: 0 완료 / 2 사용 오류 (items.csv에 없는 ID, 두 번 나온 ID, raw/가 이미 있음) / 3 다시 읽은 출력이 예상과 다름
+
+# vehicle_market 시간 순서 평가 (Step 7, 「vehicle_market 시간 순서 평가 설계서」). Claude API 키와 채점 가상 환경이 필요하다
+python tools/vm_rolling_run.py trial --device cuda          # 학습 설정 시험 (한 번. 결과가 configs/train/vm-rolling.json)
+python tools/vm_rolling_run.py run <실험> --train-config configs/train/vm-rolling.json --device cuda
+#   실험: main, norev, nokg, nomkt, nofta, textoff, qtr (평가 분기 2025Q4 ~ 2026Q3), ops (2026Q4 운영 추천)
+#   평가 분기 P마다: 자료 폴더 준비 (vm_rolling_data.py -> preprocess.py --no-split -> make_profiles.py --domain-file
+#     vehicle_market_v2 -> make_embeddings.py -> vm_cold_profiles.py) -> P-1로 검증하는 1차 학습 두 개 (이력 전체 / 최근 8개 분기)
+#     -> 검증 Recall@10이 높은 이력과 E 고르기 -> P 전 자료로 E epoch 2차 학습 -> 콜드 스타트 점수 (vm_scores.py cold)
+#   끝나면 구축팀 형식 파일로 모으고 (vm_scores.py collect) 채점 가상 환경에서 채점한다 (vm_score_eval.py, --eval-python)
+#   출력: data/vehicle_market_v2_<실험>_c<분기>/ (자료 폴더), data/vehicle_market_v2_rolling/<실험>/ (rolling_run.json,
+#     recommendations_eval.csv, score/. ops는 recommendations.csv)
+#   끝난 단계는 건너뛴다. 멈추면 같은 명령으로 다시 실행한다
 ```
 
 ## 문서 (`docs/`)
@@ -317,6 +334,7 @@ python tools/holdout_items.py data/<domain> ids.txt data/<새 도메인>
 | 7_experiment/SPiKE_supply_v2_학습_결과_보고서 | supply v2(수출 경로, 분기 사용자 추가) 첫 전체 실행의 기록: 학습 없는 규칙과의 비교, 점수가 높은 이유(분기 사용자), 기업 사용자의 품목 안 순위, 데이터 품질, 구축팀 요청 |
 | 7_experiment/SPiKE_supplement_v1_학습_결과_보고서 | 영양제 추천 도메인 supplement 첫 전체 실행의 기록 (supplement 실험의 기준): 정한 것(사용자 10건·상품 5건 기준, 구축팀 도메인 파일), 결과와 인기순 비교, 상담 권유 문장, 추천 특성, 전체 데이터에 필요한 GPU |
 | 7_experiment/SPiKE_poetry_v2_학습_결과_보고서 | 시집 추천 도메인 poetry(Goodreads) 첫 전체 실행의 기록 (poetry 실험의 기준): v1에서 멈춘 이유와 v2, 결과와 인기순·학습 없는 규칙 비교, 리뷰 없는 책의 "정보가 없다" 프로필, 비슷한 책 연결, 추천 특성 |
-| 7_experiment/SPiKE_vehicle_market_시간순서_평가_설계서 | vehicle_market(시장별로 다음 분기에 수입이 늘 차종×원산지 맞히기)를 시간 순서로 평가하는 설계 (Step 7): 시간으로 자르기와 두 번 학습, 검증 지표와 고른 이유, 누수 점검, 자료 폴더, 제거 실험, 콜드 스타트, 채점, 2026Q4 운영 추천 |
+| 7_experiment/SPiKE_vehicle_market_시간순서_평가_설계서 | vehicle_market(시장별로 다음 분기에 수입이 늘 차종×원산지 맞히기)를 시간 순서로 평가하는 설계 (Step 7): 시간으로 자르기와 두 번 학습, 검증 지표와 고른 이유, 누수 점검, 자료 폴더, 제거 실험, 콜드 스타트, 채점, 2026Q4 운영 추천, 구현 스텝과 커밋 |
+| 7_experiment/SPiKE_vehicle_market_시간순서_평가_결과_보고서 | vehicle_market 시간 순서 평가의 결과 (Step 7): 학습 설정 시험과 이력 기간, 기준선·구축팀 LightGBM 비교와 추세 목표를 넘지 못한 이유, 분기별, 현대·기아 후보, 콜드 스타트 두 방법, 제거 실험과 (가), 누수 점검, 2026Q4 운영 추천의 한계, 정한 것과 다음 실험 후보 |
 | SPiKE_데이터_디렉토리_규약 | data/ 폴더 구조 |
 | SPiKE_개선_사항 | 추후 과제, 알려진 한계, 구축팀 데이터 개선 요청 (계속 갱신) |
