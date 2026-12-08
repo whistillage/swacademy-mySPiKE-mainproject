@@ -228,6 +228,12 @@ def test_prepare_calls_each_step(tmp_path, monkeypatch):
         ("cp", [str(folder), "--prep", "v1", "--config", config, "--encoder", enc, "--domain-file", "vehicle_market_v2"]),
         ("fc", [str(folder), "--profile", "v1_vm-recent"])]
 
+    calls.clear()                                       # nomkt: an empty market context gets the fixed profile
+    nomkt = rr.prepare(ctx, "nomkt", "2025Q3", "vm-recent")
+    assert [argv for name, argv in calls if name == "cp"] == [
+        [str(nomkt), "--prep", "v1", "--config", config, "--encoder", enc, "--domain-file", "vehicle_market_v2",
+         "--empty-context", rr.EMPTY_CONTEXT]]
+
     calls.clear()
     (folder / "profile" / "v1_vm-recent" / "future_check").mkdir(parents=True)   # the folder and the check are there
     monkeypatch.setattr(rr.mp, "main", lambda argv: 4)                   # an LLM stage left some entities

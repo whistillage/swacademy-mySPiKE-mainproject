@@ -2,11 +2,15 @@
 
     python tools/vm_cold_profiles.py data/<folder> --prep v1 --config configs/profile/<method>.json
                                      --encoder configs/embedding/<encoder>.json [--domain-file NAME]
+                                     [--empty-context TEXT]
 
 A target the folder has no model user for (an eval/c<cut>.csv row with an empty user_id: the cold-start markets,
 design 3.3) is scored through the text route (design 5.6). Its profile is made like a user profile, from its
 market context alone (<folder>/cold_context.csv, written by tools/vm_rolling_data.py), with the same user prompt,
-LLM settings and encoder as the folder's user profiles. Those must be finished first:
+LLM settings and encoder as the folder's user profiles. A target whose context is empty stops the tool, unless
+--empty-context gives the profile it gets instead, without the LLM: in the folders without the market profile
+(nomkt) a market's whole context can be its profile text. Such a target is left out of the context vectors, as a
+user without a context is. The user profiles must be finished first:
     profile/<prep>_<method>/                user_llm done with this config and prompt (make_profiles.py)
     profile/<prep>_<method>/emb/<encoder>/  done with this encoder config, from the current user profiles
                                             (make_embeddings.py)
@@ -15,7 +19,8 @@ The config must have user_context true, so the user profiles read the same conte
 Writes profile/<prep>_<method>/cold/:
     raw_profiles.jsonl                  {"cold_idx", "target_id", "text"}: the context, as the LLM reads it
     llm_log.jsonl                       one line per LLM answer or failure, appended (make_profiles.py's lines)
-    llm_profiles.jsonl                  {"cold_idx", "target_id", "text"}, when all succeeded
+    llm_profiles.jsonl                  {"cold_idx", "target_id", "text"}, when all succeeded (an empty context:
+                                        the --empty-context text)
     emb/<encoder>/cold_embeddings.npz   ids: target ids, embeddings: float32 [targets, d]
     emb/<encoder>/cold_context_embeddings.npz, user_context_embeddings.npz
                                         the market context texts themselves through the same encoder, of the
@@ -60,9 +65,9 @@ class DataError(Exception):
     """cold_context.csv is missing or malformed (exit code 3)."""
 
 
-def read_context(path: Path) -> list:
-    """[(target_id, text)] in file order: header target_id,text, each target once, no empty text (such a target
-    would have nothing to be profiled from)."""
+def read_context(path: Path, empty_ok: bool = False) -> list:
+    """[(target_id, text)] in file order: header target_id,text, each target once, no empty text unless empty_ok
+    (such a target has nothing to be profiled from)."""
     if not path.is_file():
         raise DataError(f"{CONTEXT_FILE}이 없습니다: {path} (tools/vm_rolling_data.py가 씁니다)")
     with open(path, encoding="utf-8", newline="") as f:
@@ -77,8 +82,9 @@ def read_context(path: Path) -> list:
     if twice:
         raise DataError(f"{path.name}에 두 번 이상 나오는 대상: {', '.join(twice)}")
     empty = [target for target, text in rows if not text.strip()]
-    if empty:
-        raise DataError(f"시장 문맥이 빈 대상이 있습니다 (프로필을 만들 글이 없음): {', '.join(empty)}")
+    if empty and not empty_ok:
+        raise DataError(f"시장 문맥이 빈 대상이 있습니다 (프로필을 만들 글이 없음, 대신 쓸 글은 --empty-context): "
+                        f"{', '.join(empty)}")
     return [(target, text) for target, text in rows]
 
 
@@ -117,7 +123,8 @@ def write_jsonl(path: Path, rows: list):
 
 
 async def make_llm(run: mp.Run, cold: Path, meta: dict, rows: list, prompt: str, log, http_client, sleep):
-    """make_profiles.py's LLM requests, log and resume (design 6.6) for the cold-start targets."""
+    """make_profiles.py's LLM requests, log and resume (design 6.6) for the cold-start targets. A target with an
+    empty context is not asked: its profile is meta["llm"]["empty_context"] (run_cold allows it only then)."""
     record, output = meta["llm"], cold / LLM_FILE
     save = lambda: mp.write_atomic(cold / "meta.json", json.dumps(meta, ensure_ascii=False, indent=2) + "\n")
     if record.get("status") == "done":
@@ -126,33 +133,37 @@ async def make_llm(run: mp.Run, cold: Path, meta: dict, rows: list, prompt: str,
         log(f"프로필은 이미 완료되어 건너뜁니다: {output}")
         return
     raw_hashes = [mp.text_hash(row["text"]) for row in rows]
+    asked = [row for row in rows if row["text"].strip()]
     latest = mp.latest_log_lines(cold / LOG_FILE, IDX, raw_hashes)
-    todo = [row for row in rows if latest.get(row[IDX], {}).get("status") != "ok"]
+    todo = [row for row in asked if latest.get(row[IDX], {}).get("status") != "ok"]
     if todo:
         client = mp.make_client(run.settings, http_client)
         try:
             server = await mp.server_info(client, run.settings)
             record["env"] = {**mp.git_info(), **mp.llm_package_version(run.settings), "server": server}
             save()
-            log(f"시작: {cold / RAW_FILE} -> {cold / LOG_FILE}, 대상 {len(todo):,}개 (이미 성공 {len(rows) - len(todo):,}개)")
+            log(f"시작: {cold / RAW_FILE} -> {cold / LOG_FILE}, 대상 {len(todo):,}개 (이미 성공 {len(asked) - len(todo):,}개)")
             await mp.run_requests(client, run.settings, prompt, todo, IDX, raw_hashes, latest, cold / LOG_FILE, log,
                                   sleep)
         finally:
             await client.close()
-    stats = mp.llm_stats(latest, len(rows), KIND)
+    stats = mp.llm_stats(latest, len(asked), KIND)
     record["stats"] = stats
     failures = [latest[i] for i in sorted(latest) if latest[i]["status"] != "ok"]
     if failures or stats["not_run"]:
         save()
         for line in failures:
             log(f"  {rows[line[IDX]]['target_id']}: {line['status']} - {line['error']}")
-        raise mp.StageIncomplete(f"프로필이 없는 대상이 {len(rows) - stats['ok']:,}개 있습니다. "
+        raise mp.StageIncomplete(f"프로필이 없는 대상이 {len(asked) - stats['ok']:,}개 있습니다. "
                                  f"다시 실행하면 실패한 것만 다시 시도합니다")
-    write_jsonl(output, [{IDX: row[IDX], "target_id": row["target_id"], "text": latest[row[IDX]]["text"]}
+    write_jsonl(output, [{IDX: row[IDX], "target_id": row["target_id"],
+                          "text": latest[row[IDX]]["text"] if row["text"].strip() else record["empty_context"]}
                          for row in rows])
-    record.update(status="done", finished=mp.now(), count=len(rows), output=mp.file_hash(output))
+    record.update(status="done", finished=mp.now(), count=len(rows), empty_context_targets=len(rows) - len(asked),
+                  output=mp.file_hash(output))
     save()
-    log(f"프로필 완료: {len(rows):,}개, 단어 제한({mp.WORD_LIMITS[KIND]}) 초과 {stats['over_word_limit']:,}")
+    fixed = f" (문맥이 비어 정해진 글을 쓴 대상 {len(rows) - len(asked):,}개)" if len(asked) < len(rows) else ""
+    log(f"프로필 완료: {len(rows):,}개{fixed}, 단어 제한({mp.WORD_LIMITS[KIND]}) 초과 {stats['over_word_limit']:,}")
 
 
 class LazyEncoder:
@@ -215,8 +226,8 @@ def make_vectors(cold: Path, meta: dict, method: str, enc: me.Settings, user_emb
 def make_context_vectors(run: mp.Run, cold: Path, meta: dict, method: str, enc: me.Settings, user_emb: dict,
                          context: list, log, encoder=None):
     """Design 5.6, the similar-market comparison: the market context texts themselves through the same encoder,
-    for the cold-start targets (cold_context.csv) and the prep's users (user_context.csv; a user whose context
-    is empty is left out, there is nothing to compare). Without a cold-start target, or without a user to
+    for the cold-start targets (cold_context.csv) and the prep's users (user_context.csv; a target or a user whose
+    context is empty is left out, there is nothing to compare). Without a cold-start target, or without a user to
     compare with, nothing is encoded: both files are empty."""
     import numpy as np
 
@@ -241,7 +252,8 @@ def make_context_vectors(run: mp.Run, cold: Path, meta: dict, method: str, enc: 
     prep = mp.load_prep(run.prep_dir)
     texts = mp.load_user_context(run.domain_dir / mp.USER_CONTEXT_FILE, prep)
     users = [(u, text) for u, text in zip(prep.user_ids, texts) if text.strip()]
-    rows = {"cold": context if users else [], "user": users if context else []}
+    targets = [(t, text) for t, text in context if text.strip()]
+    rows = {"cold": targets if users else [], "user": users if targets else []}
     record = {"config": enc.as_dict(), "inputs": inputs, "status": "incomplete", "started": mp.now()}
     outputs, stats, device = {}, {}, None
     for kind, path in paths.items():
@@ -254,19 +266,23 @@ def make_context_vectors(run: mp.Run, cold: Path, meta: dict, method: str, enc: 
         outputs[path.name], stats[kind] = mp.file_hash(path), me.kind_stats(vectors, counts, enc.max_length)
     record.update(model=user_emb["model"], env={**mp.git_info(), "torch": me.package_version("torch"),
                                                 "transformers": me.package_version("transformers"), "device": device},
-                  stats={**stats, "users_without_context": len(texts) - len(users)}, status="done",
+                  stats={**stats, "users_without_context": len(texts) - len(users),
+                         "targets_without_context": len(context) - len(targets)}, status="done",
                   finished=mp.now(), outputs=outputs)
     records[method] = record
     mp.write_atomic(cold / "meta.json", json.dumps(meta, ensure_ascii=False, indent=2) + "\n")
+    empty = f"문맥이 빈 대상 {len(context) - len(targets):,}개, " if len(targets) < len(context) else ""
     log(f"시장 문맥 벡터 완료: 대상 {len(rows['cold']):,}개, 사용자 {len(rows['user']):,}명 "
-        f"(문맥이 빈 사용자 {len(texts) - len(users):,}명 뺌) -> {folder}")
+        f"({empty}문맥이 빈 사용자 {len(texts) - len(users):,}명 뺌) -> {folder}")
 
 
-async def run_cold(run: mp.Run, enc_path: Path, enc: me.Settings, http_client=None, sleep=asyncio.sleep) -> dict:
+async def run_cold(run: mp.Run, enc_path: Path, enc: me.Settings, http_client=None, sleep=asyncio.sleep,
+                   empty_context: str = None) -> dict:
     prompt = mp.load_prompts(run.prompts_name)[KIND]
     check_user_profiles(run, prompt)
     user_emb = check_user_embeddings(run, run.out_dir / "emb" / enc_path.stem, enc)
-    context = read_context(run.domain_dir / CONTEXT_FILE)
+    context = read_context(run.domain_dir / CONTEXT_FILE, empty_ok=empty_context is not None)
+    fixed = empty_context if any(not text.strip() for _, text in context) else None   # recorded only when used
     cold = run.out_dir / COLD_DIR
     log = mp.Log(cold / "cold.log", "cold")
     config = mp.stage_config("user_llm", run.settings)
@@ -277,6 +293,8 @@ async def run_cold(run: mp.Run, enc_path: Path, enc: me.Settings, http_client=No
     if path.exists():
         meta = json.loads(path.read_text(encoding="utf-8"))
         problems = mp.stage_differences(meta["llm"], config, inputs, prompt)
+        if meta["llm"].get("empty_context") != fixed:
+            problems.append(f"문맥이 빈 대상의 글: 기록 {meta['llm'].get('empty_context')!r}, 지금 {fixed!r}")
         if problems:
             raise mp.TrackingError(f"{cold}가 지금과 맞지 않습니다:\n  - " + "\n  - ".join(problems)
                                    + f"\n다시 만들려면 {cold}를 지우세요")
@@ -285,6 +303,8 @@ async def run_cold(run: mp.Run, enc_path: Path, enc: me.Settings, http_client=No
                 "llm": {"status": "incomplete", "started": mp.now(), "config": config, "prompt": prompt,
                         "inputs": inputs},
                 "emb": {}}
+        if fixed is not None:
+            meta["llm"]["empty_context"] = fixed
         if run.domain_file:
             meta["prompts_file"] = f"{run.domain_file}.json"
         cold.mkdir(parents=True, exist_ok=True)
@@ -306,6 +326,8 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--config", required=True, type=Path, help="profile config of the user profiles")
     p.add_argument("--encoder", required=True, type=Path, help="encoder config of the user vectors")
     p.add_argument("--domain-file", help="read prompts/<NAME>.json instead of the folder's own name")
+    p.add_argument("--empty-context", metavar="TEXT",
+                   help="the profile of a target whose market context is empty, without the LLM (default: stop)")
     return p.parse_args(argv)
 
 
@@ -318,6 +340,8 @@ def main(argv=None, http_client=None, sleep=asyncio.sleep) -> int:
         if not run.settings.user_context:
             raise ValueError(f"콜드 스타트 프로필은 시장 문맥으로 만들므로 user_context가 true인 설정이어야 합니다: "
                              f"{a.config.name}")
+        if a.empty_context is not None and not a.empty_context.strip():
+            raise ValueError("--empty-context의 글이 비었습니다")
         enc = me.load_settings(a.encoder)
         me.check_run(me.Run(domain_dir=a.domain_dir, profile_version=run.out_dir.name, config_path=a.encoder,
                             settings=enc))   # encoder config name, profile folder, torch and transformers
@@ -325,7 +349,7 @@ def main(argv=None, http_client=None, sleep=asyncio.sleep) -> int:
         print(f"설정 오류: {e}")
         return 2
     try:
-        meta = asyncio.run(run_cold(run, a.encoder, enc, http_client, sleep))
+        meta = asyncio.run(run_cold(run, a.encoder, enc, http_client, sleep, a.empty_context))
     except me.ModelError as e:
         print(f"설정 오류: {e}")
         return 2

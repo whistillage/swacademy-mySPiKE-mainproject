@@ -11,7 +11,8 @@ the base config, the cold-start method of the collected file:
     main      main folders, vm-recent; text (and a second file with the similar-market comparison)
     norev     main folders, vm-norev (profiles without reviews); text
     nokg      main folders, vm-nokg (profiles without KG sentences), kg false; text
-    nomkt     nomkt folders, vm-recent; text
+    nomkt     nomkt folders, vm-recent; text (a cold-start market with an empty context: the profile "No
+              information is available about this market.")
     nofta     nofta folders, vm-recent; text
     textoff   main folders, vm-recent, text_rho 0 and align_coef 0; similar (the text route needs trained
               projections)
@@ -86,6 +87,9 @@ OPS_QUARTER = "2026Q4"
 HISTORY = {"all": 0, "last8": 700}             # design 2.3; equal valid scores keep "all" (the first)
 VALID_K = 10                                   # design 2.4: valid Recall@10, the base config's first topk
 RECORD = "rolling_run.json"
+# nomkt folders: a cold-start market whose whole context was its market profile text (MKT_MK) gets this profile,
+# without the LLM (decided 2026-12-08)
+EMPTY_CONTEXT = "No information is available about this market."
 
 
 @dataclass(frozen=True)
@@ -193,7 +197,8 @@ def prepare(ctx: Context, variant: str, cut: str, profile: str, future_check: bo
     step("임베딩", me.main([str(folder), "--profile", version, "--config", str(ctx.encoder)]))
     rp.free_gpu()
     step("콜드 스타트 프로필", cp.main([str(folder), "--prep", PREP, "--config", str(config), "--encoder",
-                                    str(ctx.encoder), "--domain-file", DOMAIN_FILE]))
+                                    str(ctx.encoder), "--domain-file", DOMAIN_FILE]
+                                   + (["--empty-context", EMPTY_CONTEXT] if variant == "nomkt" else [])))
     rp.free_gpu()
     if future_check and not (folder / "profile" / version / "future_check").exists():
         step("미래 지식 점검", fc.main([str(folder), "--profile", version]))

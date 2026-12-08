@@ -72,8 +72,8 @@ def st(tmp_path, monkeypatch):
     return st
 
 
-def cold(st, encoder=ENCODER) -> int:
-    return cp.main([str(st.domain), "--prep", "v1", "--config", str(st.config), "--encoder", str(encoder)],
+def cold(st, encoder=ENCODER, extra=()) -> int:
+    return cp.main([str(st.domain), "--prep", "v1", "--config", str(st.config), "--encoder", str(encoder), *extra],
                    sleep=no_sleep)
 
 
@@ -227,3 +227,47 @@ def test_bad_cold_context(st, capsys, rows, message):
     assert cold(st) == 3
     assert message in capsys.readouterr().out
     assert not out(st).exists()
+
+
+FIXED = "No information is available about this market."
+
+
+def test_an_empty_context_gets_the_fixed_text(st, capsys):
+    rows = COLD + [("MKT_ZZ_2025Q3", "")]
+    write_csv(st.domain / "cold_context.csv", ("target_id", "text"), rows)
+    before = len(st.server.chat_bodies())
+    assert cold(st, extra=["--empty-context", FIXED]) == 0
+    sent = st.server.chat_bodies()[before:]                  # the LLM is not asked for the empty one
+    assert sorted(b["messages"][1]["content"] for b in sent) == sorted(text for _, text in COLD)
+    profiles = jsonl(out(st) / "llm_profiles.jsonl")
+    assert [r["target_id"] for r in profiles] == [t for t, _ in rows]
+    assert profiles[2]["text"] == FIXED and FIXED not in (profiles[0]["text"], profiles[1]["text"])
+    folder = out(st) / "emb" / "simcse-roberta-large"
+    with np.load(folder / "cold_embeddings.npz") as z:      # its vector is the fixed text's
+        assert z["ids"].tolist() == [t for t, _ in rows]
+        assert np.array_equal(z["embeddings"][2], np.array(vector(FIXED), dtype=np.float32))
+    with np.load(folder / "cold_context_embeddings.npz") as z:   # nothing to compare: left out
+        assert z["ids"].tolist() == [t for t, _ in COLD]
+    meta = json.loads((out(st) / "meta.json").read_text(encoding="utf-8"))
+    assert (meta["llm"]["empty_context"], meta["llm"]["empty_context_targets"], meta["llm"]["stats"]["ok"]) == \
+        (FIXED, 1, 2)
+    assert meta["context_emb"]["simcse-roberta-large"]["stats"]["targets_without_context"] == 1
+    assert "정해진 글을 쓴 대상 1개" in (out(st) / "cold.log").read_text(encoding="utf-8")
+
+    requests = len(st.server.requests)
+    assert cold(st, extra=["--empty-context", FIXED]) == 0   # finished: nothing asked again
+    assert len(st.server.requests) == requests
+    capsys.readouterr()
+    assert cold(st, extra=["--empty-context", "Nothing known."]) == 3
+    assert "문맥이 빈 대상의 글: 기록" in capsys.readouterr().out
+    assert cold(st) == 3                                     # without the option an empty context stops
+    assert "대신 쓸 글은 --empty-context" in capsys.readouterr().out
+    assert cold(st, extra=["--empty-context", " "]) == 2
+    assert "--empty-context의 글이 비었습니다" in capsys.readouterr().out
+
+
+def test_the_fixed_text_is_not_recorded_when_no_context_is_empty(st):
+    assert cold(st) == 0
+    assert cold(st, extra=["--empty-context", FIXED]) == 0  # the same profiles: skipped, not "changed"
+    meta = json.loads((out(st) / "meta.json").read_text(encoding="utf-8"))
+    assert "empty_context" not in meta["llm"] and meta["llm"]["empty_context_targets"] == 0
