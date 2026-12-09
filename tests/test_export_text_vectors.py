@@ -104,6 +104,8 @@ def test_export(tmp_path, fake_encoder):
     assert np.allclose(vectors, by_hand(state, text), atol=1e-6)
     assert np.allclose(np.linalg.norm(vectors, axis=1), 1.0, atol=1e-6)
     assert (out / "item_ids.txt").read_text(encoding="utf-8").splitlines() == ITEM_IDS     # item_idx order
+    encoder = np.fromfile(out / "item_text_encoder.f32", dtype="<f4").reshape(N_ITEMS, -1)
+    assert np.array_equal(encoder, text.astype(np.float32))            # the run's text vectors, item_idx order
 
     weights, settings = pt.read_weights(out / "text_proj_item.npz")
     assert settings == ENCODER
@@ -125,7 +127,11 @@ def test_export(tmp_path, fake_encoder):
     assert "마지막 층 출력" in m["method"] and "L2 정규화" in m["method"] and "정규화 안 함" in m["method"]
     assert m["check"]["fromWeights"]["maxAbsDiff"] <= et.WEIGHTS_TOLERANCE
     assert m["check"]["fromTexts"]["maxAbsDiff"] <= et.TEXTS_TOLERANCE
+    assert m["check"]["encoderFromFile"] == {"maxAbsDiff": 0.0}
+    assert m["encoderVectors"] == {"vectors": "item_text_encoder.f32", "rows": N_ITEMS, "dim": DIM, "normalized": False,
+                                   "score": "cosine", "note": et.ENCODER_NOTE}
     assert m["sha256"] == {name: mp.file_hash(out / name) for name in et.FILES}
+    assert "item_text_encoder.f32" in m["sha256"]
 
     assert et.main([str(run), "--examples", ITEM_IDS[0], "--device", "cpu"]) == 2          # only once
 
@@ -139,11 +145,13 @@ def test_export_user(tmp_path, fake_encoder):
     out = run / "export_text_user"
     assert sorted(p.name for p in out.iterdir()) == sorted([*et.USER.files, "manifest.json"])
     assert et.USER.files == ("user_text_emb.f32", "user_ids.txt", "text_proj_user.npz", "project_text.py",
-                             "profile_prompt.md")
+                             "profile_prompt.md", "user_text_encoder.f32")
 
     vectors = np.fromfile(out / "user_text_emb.f32", dtype="<f4").reshape(N_USERS, -1)
     state = torch.load(run / "best.pth", map_location="cpu")
     text = np.array([[float(u)] * DIM for u in range(N_USERS)])
+    encoder = np.fromfile(out / "user_text_encoder.f32", dtype="<f4").reshape(N_USERS, -1)
+    assert np.array_equal(encoder, text.astype(np.float32))
     assert np.allclose(vectors, by_hand(state, text, "text_user_proj"), atol=1e-6)
     assert not np.allclose(vectors, by_hand(state, text), atol=1e-3)                     # not the item projection
     assert (out / "user_ids.txt").read_bytes() == (run / "export" / "user_ids.txt").read_bytes()
@@ -183,12 +191,14 @@ def test_export_aux(tmp_path, fake_encoder):
     out = run / "export_text_aux"
     assert sorted(p.name for p in out.iterdir()) == sorted([*et.AUX.files, "manifest.json"])
     assert et.AUX.files == ("aux_text_emb.f32", "aux_ids.txt", "text_proj_aux.npz", "project_text.py",
-                            "profile_prompt.md")
+                            "profile_prompt.md", "aux_text_encoder.f32")
 
     vectors = np.fromfile(out / "aux_text_emb.f32", dtype="<f4").reshape(N_ENTITIES, -1)
     state = torch.load(run / "best.pth", map_location="cpu")
     text = np.array([[float(N_ITEMS + a)] * DIM for a in range(N_ENTITIES)])
     assert np.allclose(vectors, by_hand(state, text), atol=1e-6)        # the item (entity) projection
+    encoder = np.fromfile(out / "aux_text_encoder.f32", dtype="<f4").reshape(N_ENTITIES, -1)
+    assert np.array_equal(encoder, text.astype(np.float32))            # the aux rows of the entity text vectors
     assert (out / "aux_ids.txt").read_bytes() == (run / "export" / "aux_ids.txt").read_bytes()
     assert (out / "aux_ids.txt").read_text(encoding="utf-8").splitlines() == AUX_IDS       # aux_idx order
     weights, settings = pt.read_weights(out / "text_proj_aux.npz")
@@ -253,6 +263,22 @@ def test_a_failed_check_leaves_nothing(tmp_path, fake_encoder, monkeypatch, caps
     assert sorted(p.name for p in run.iterdir()) == ["best.pth", "meta.json", "tensorboard", "train.log"]
 
 
+def test_encoder_vectors_that_do_not_read_back_leave_nothing(tmp_path, fake_encoder, monkeypatch, capsys):
+    _, run = trained(tmp_path)
+    write = et.write_files
+
+    def write_then_change(folder, *args):
+        write(folder, *args)
+        encoder = np.fromfile(folder / "item_text_encoder.f32", dtype="<f4")
+        encoder[-1] += 1.0
+        encoder.tofile(folder / "item_text_encoder.f32")
+
+    monkeypatch.setattr(et, "write_files", write_then_change)
+    assert et.main([str(run), "--examples", ITEM_IDS[0], "--device", "cpu"]) == 3
+    assert "item_text_encoder.f32를 다시 읽은 벡터가 학습의 텍스트 벡터와 다릅니다" in capsys.readouterr().out
+    assert not (run / "export_text").exists()
+
+
 def test_profile_texts_not_the_embedded_ones(tmp_path, fake_encoder, capsys):
     ours, run = trained(tmp_path)
     jsonl(ours.profile / "llm" / "item_llm_profiles.jsonl",
@@ -305,6 +331,12 @@ def test_cli(tmp_path, monkeypatch):
     assert got.shape == (len(TEXTS), 4) and np.allclose(got, expected, atol=1e-6)
     assert np.allclose(np.linalg.norm(got, axis=1), 1.0, atol=1e-6)
     assert (tmp_path / "out_ids.txt").read_text(encoding="utf-8").splitlines() == [f"0{k}" for k in range(len(TEXTS))]
+
+    assert pt.main([str(w), str(tmp_path / "in.jsonl"), str(tmp_path / "enc"), "--device", "cpu", "--encoder-only"]) == 0
+    got = np.fromfile(tmp_path / "enc.f32", dtype="<f4").reshape(len(TEXTS), -1)    # step 1 only: the encoder's size
+    expected = pt.TextProjector(w, device="cpu", encoder=(encoder.tokenizer, encoder.model)).encode(TEXTS)
+    assert got.shape == (len(TEXTS), 8) and np.allclose(got, expected, atol=1e-6)
+    assert (tmp_path / "enc_ids.txt").read_text(encoding="utf-8").splitlines() == [f"0{k}" for k in range(len(TEXTS))]
 
     weights_file(w, {**settings, "weights_sha256": "0" * 64})                       # not the named encoder
     assert pt.main([str(w), str(tmp_path / "in.jsonl"), str(tmp_path / "out2"), "--device", "cpu"]) == 2

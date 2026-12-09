@@ -278,8 +278,10 @@ python tools/export_text_vectors.py data/<domain>/train/<YYYYMMDD-HHMMSS>_spike 
 #     item_text_emb.f32: float32 little-endian, 행 우선 [상품 수, 64], 머리글 없음. item_ids.txt: export/와 같은 순서
 #     text_proj_item.npz: 투영망 가중치 w1, b1, w2, b2 + 인코더 설정. project_text.py: tools/project_text.py 사본
 #     profile_prompt.md: 프로필 프롬프트, 요청 설정, 원재료 글 규칙, --examples의 입력과 결과
+#     item_text_encoder.f32: 프로필 글의 인코더 벡터 [상품 수, 1024] (투영 전 입력, 학습이 쓴 그 벡터). 새 글(검색 질문 등)과
+#       인코더 공간에서 코사인으로 비교하는 용도 (project_text.py --encoder-only). 투영 벡터, 학습 벡터와는 섞지 않는다
 #     manifest.json: 형식, 계산 방법 한 줄, 학습 출처, 확인 결과, 파일 해시
-#   가중치 파일로, 그리고 프로필 글부터 인코더까지 다시 계산해 벡터가 맞을 때만 폴더가 생긴다
+#   다시 읽은 인코더 벡터가 학습의 것과 같고, 가중치 파일로, 그리고 프로필 글부터 인코더까지 다시 계산해 벡터가 맞을 때만 폴더가 생긴다
 #   투영 벡터는 같은 학습의 투영 벡터끼리 비교한다: 상품끼리, 또는 사용자·상품·aux 투영끼리 (정렬 학습이 셋을 섞어 맞춤)
 #   다른 학습의 투영, export/의 user_emb, item_emb, aux_emb와는 섞어 내적하지 않는다
 #   종료 코드: 0 성공 / 2 사용 오류 (끝나지 않은 학습, 텍스트를 쓰지 않은 학습, KG 없는 학습의 aux, 내보낼 폴더가 이미 있음,
@@ -288,6 +290,7 @@ python tools/export_text_vectors.py data/<domain>/train/<YYYYMMDD-HHMMSS>_spike 
 # 새 프로필 글 -> 64차원 투영 텍스트 벡터 (export_text*/ 안의 두 파일만 있으면 된다)
 python tools/project_text.py <export_text>/text_proj_item.npz profiles.jsonl out     # 사용자 글은 text_proj_user.npz, aux 글은 text_proj_aux.npz
 #   profiles.jsonl: 한 줄에 {"id": ..., "text": ...} 하나. 출력: out.f32 (float32 [개수, 64]), out_ids.txt
+#   --encoder-only: 투영하지 않은 인코더 벡터 [개수, 1024]를 쓴다 (<side>_text_encoder.f32와 코사인 비교용)
 #   인코더는 가중치 파일에 적힌 Hugging Face 모델·revision을 받아 sha256을 확인한 뒤 쓴다
 
 # 사진 글 투영기: train 사진 글 -> 학습된 상품 벡터(export/item_emb.f32)로 맞추고, eval 사진 글을 투영 (export/가 먼저 있어야 한다)

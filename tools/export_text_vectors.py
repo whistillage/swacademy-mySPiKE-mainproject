@@ -17,20 +17,26 @@ vector; only for a run with the KG. --entity picks the side (default item); --ex
     text_proj_<side>.npz   the projection weights w1, b1, w2, b2 and the encoder settings (encoder, a JSON string)
     project_text.py        a copy of tools/project_text.py: a profile text -> its vector, without this repository
     profile_prompt.md      the side's profile prompt, the request settings, how the user message is built, examples
+    <side>_text_encoder.f32  float32, little-endian, row-major [rows, 1024], no header: the encoder vectors of the
+                           profile texts, the input of the projection, as the run trained on them (its embeddings)
     manifest.json          the format, the run it came from, the checks below, file hashes
 
 The alignment loss samples users and KG entities (items and aux nodes) together and fits the cosines between their
 projected text vectors to the cosines between their model vectors, so the projected vectors of users, items and aux
-nodes of the SAME run are comparable (cosine); vectors of different runs are not.
+nodes of the SAME run are comparable (cosine); vectors of different runs are not. The encoder vectors are there to
+compare a new text (a search question, say) with the profiles in the encoder's own space: project_text.py
+--encoder-only makes a new text's, by the same settings; they are compared by cosine, never with projected vectors.
 
-After writing, two checks; only when both pass does the folder appear:
+After writing, three checks; only when all pass does the folder appear:
+    0. The encoder vectors read back are the run's text vectors.
     1. project_text.py with the written weights gives the written vectors from the run's text vectors.
     2. project_text.py, encoder included, gives them again from the profile texts (llm/<side>_llm_profiles.jsonl,
        which must be the file the embeddings were made from).
 A text-free run (text_rho and align_coef both 0) is refused: its projections were never trained.
 
 Exit codes: 0 done, 2 usage error (not a finished run, the folder already there, bad --examples, text-free run,
-aux of a run without the KG, encoder not available, no GPU), 3 tracking error (the inputs changed since training, a check failed).
+aux of a run without the KG, encoder not available, no GPU), 3 tracking error (the inputs changed since training,
+a check failed).
 
 Needs requirements-gpu.txt (as train.py) and transformers (as make_embeddings.py).
 """
@@ -55,6 +61,10 @@ TEXTS_TOLERANCE = 1e-4          # check 2: the encoder run again (other batches,
 MAX_EXAMPLES = 10
 ENCODER_KEYS = ("model", "revision", "weights_file", "weights_sha256", "pooling", "normalize", "max_length", "dtype")
 POOLING_WORDS = {"cls": "CLS(첫 토큰 자리의 마지막 층 출력)", "mean": "마지막 층 평균", "pooler": "pooler 출력"}
+ENCODER_NOTE = ("프로필 글을 인코더(projection.encoder 설정)에 넣은 벡터 = 투영 전의 입력 x. 학습이 쓴 그 벡터(임베딩 파일)다. "
+                "새 글(예: 검색 질문)은 project_text.py --encoder-only로 같은 설정의 벡터를 만들어 이 벡터와 코사인으로 비교한다 "
+                "(normalized가 false이면 각 벡터를 길이로 나눈 뒤 내적). 학습과 무관한 인코더 공간의 비교이므로 투영 벡터, "
+                "export/의 학습 벡터와는 섞어 비교하지 않는다")
 
 
 @dataclass(frozen=True)
@@ -68,7 +78,11 @@ class Side:
     @property
     def files(self) -> tuple:
         return (f"{self.name}_text_emb.f32", f"{self.name}_ids.txt", f"text_proj_{self.name}.npz", "project_text.py",
-                "profile_prompt.md")
+                "profile_prompt.md", self.encoder_file)
+
+    @property
+    def encoder_file(self) -> str:
+        return f"{self.name}_text_encoder.f32"
 
     @property
     def list_file(self) -> str:
@@ -258,11 +272,14 @@ def profile_prompt(inputs, meta: dict, rows: list, examples: list, side: Side = 
     return "\n".join(lines)
 
 
-def write_files(folder: Path, vectors, rows: list, weights: dict, settings: dict, prompt_md: str, side: Side = ITEM):
+def write_files(folder: Path, vectors, encoded, rows: list, weights: dict, settings: dict, prompt_md: str,
+                side: Side = ITEM):
+    """The side's files; encoded: the run's text vectors of the side (the encoder vectors)."""
     import numpy as np
     folder.mkdir()
     emb, ids, npz = side.files[:3]
     np.ascontiguousarray(vectors, dtype="<f4").tofile(folder / emb)
+    np.ascontiguousarray(encoded, dtype="<f4").tofile(folder / side.encoder_file)
     (folder / ids).write_text("".join(r[side.id] + "\n" for r in rows), encoding="utf-8", newline="\n")
     np.savez(folder / npz, **weights, encoder=np.array(json.dumps(settings, ensure_ascii=False)))
     shutil.copyfile(TOOLS / "project_text.py", folder / "project_text.py")
@@ -270,8 +287,13 @@ def write_files(folder: Path, vectors, rows: list, weights: dict, settings: dict
 
 
 def check(folder: Path, n: int, text_vectors, texts: list, device: str, log, side: Side = ITEM) -> dict:
-    """The two checks of the module docstring, on the files as written. Raises TrackingError when one fails."""
+    """The three checks of the module docstring, on the files as written. Raises TrackingError when one fails."""
     import numpy as np
+    written = ee.read_vectors(folder / side.encoder_file, n)
+    from_file = float(np.abs(written - text_vectors).max()) if written.shape == text_vectors.shape else float("inf")
+    log(f"확인 0: 다시 읽은 인코더 벡터와 학습의 텍스트 벡터의 차이 최대 {from_file:.2e}")
+    if from_file != 0:
+        raise mp.TrackingError(f"{side.encoder_file}를 다시 읽은 벡터가 학습의 텍스트 벡터와 다릅니다 (최대 차이 {from_file:.2e})")
     vectors = ee.read_vectors(folder / side.files[0], n)
     projector = pt.TextProjector(folder / side.files[2], device=device)
     from_weights = float(np.abs(projector.project(text_vectors) - vectors).max())
@@ -285,7 +307,8 @@ def check(folder: Path, n: int, text_vectors, texts: list, device: str, log, sid
     log(f"확인 2: 프로필 글로 다시 계산한 벡터와의 차이 최대 {from_texts:.2e} (인코더 벡터 차이 최대 {encoder:.2e})")
     if from_texts > TEXTS_TOLERANCE:
         raise mp.TrackingError(f"프로필 글로 다시 계산한 벡터가 내보낸 벡터와 다릅니다 (최대 차이 {from_texts:.2e})")
-    return {"fromWeights": {"maxAbsDiff": from_weights, "tolerance": WEIGHTS_TOLERANCE},
+    return {"encoderFromFile": {"maxAbsDiff": from_file},
+            "fromWeights": {"maxAbsDiff": from_weights, "tolerance": WEIGHTS_TOLERANCE},
             "fromTexts": {"maxAbsDiff": from_texts, "encoderMaxAbsDiff": encoder, "tolerance": TEXTS_TOLERANCE}}
 
 
@@ -325,6 +348,8 @@ def manifest(run: Path, meta: dict, n: int, weights: dict, settings: dict, examp
         "projection": {"weights": npz, "script": "project_text.py",
                        "formula": "v = W2 · relu(W1 · x + b1) + b2, 그 뒤 v / |v|  (x = 인코더 벡터)",
                        "shapes": {k: list(v.shape) for k, v in weights.items()}, "encoder": settings},
+        "encoderVectors": {"vectors": side.encoder_file, "rows": n, "dim": int(weights["w1"].shape[1]),
+                           "normalized": bool(settings["normalize"]), "score": "cosine", "note": ENCODER_NOTE},
         "profilePrompt": {"file": "profile_prompt.md", "examples": examples},
         "source": {"run": f"data/{meta['domain']}/train/{run.name}", "prepVersion": meta["prep_version"],
                    "profileVersion": meta["profile_version"], "embedding": meta["embedding"],
@@ -361,7 +386,8 @@ def export(run: Path, examples_arg: str, device: str, log=print, side: Side = IT
     ids = side.files[1]
     shutil.rmtree(tmp, ignore_errors=True)
     try:
-        write_files(tmp, vectors, rows, weights, settings, profile_prompt(inputs, meta, rows, examples, side), side)
+        write_files(tmp, vectors, encoded, rows, weights, settings, profile_prompt(inputs, meta, rows, examples, side),
+                    side)
         if (run / "export" / ids).is_file() and (run / "export" / ids).read_bytes() != (tmp / ids).read_bytes():
             raise mp.TrackingError(f"{ids}가 export/{ids}와 다릅니다")
         checks = check(tmp, n, encoded, texts, device, log, side)

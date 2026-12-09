@@ -4,11 +4,14 @@ needs only this file and the weights file, not the mySPiKE repository. text_proj
 vectors, text_proj_user.npz user profiles, text_proj_aux.npz aux profiles (the same weights as the item file); vectors
 of the same training run can be compared, also an item with a user or an aux node.
 
-    python project_text.py text_proj_item.npz profiles.jsonl out [--device cpu] [--batch-size 64]
+    python project_text.py text_proj_item.npz profiles.jsonl out [--device cpu] [--batch-size 64] [--encoder-only]
 
     profiles.jsonl   one JSON object per line, {"id": "...", "text": "..."}; the text is a finished profile
     out.f32          float32, little-endian, row-major [lines, 64], no header; row n = line n of the input
     out_ids.txt      line n = the id of row n
+
+--encoder-only writes step 1's encoder vectors instead ([lines, 1024]): any text (a search question, say) made
+comparable, by cosine, with the profiles' encoder vectors exported beside the weights file (<side>_text_encoder.f32).
 
 From Python:
 
@@ -181,6 +184,8 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("out", type=Path, help="writes <out>.f32 and <out>_ids.txt")
     p.add_argument("--device", default=None, help="cuda or cpu (default: cuda if there is one)")
     p.add_argument("--batch-size", type=int, default=64, help="texts per encoder batch (default 64)")
+    p.add_argument("--encoder-only", action="store_true",
+                   help="write the encoder vectors (step 1, [lines, 1024]) instead of the projected vectors")
     return p.parse_args(argv)
 
 
@@ -190,7 +195,8 @@ def main(argv=None) -> int:
         if a.batch_size < 1:
             raise ValueError(f"--batch-size는 1 이상이어야 합니다: {a.batch_size}")
         ids, texts = read_profiles(a.profiles)
-        vectors = TextProjector(a.weights, a.device, a.batch_size).vectors(texts)
+        projector = TextProjector(a.weights, a.device, a.batch_size)
+        vectors = projector.encode(texts) if a.encoder_only else projector.vectors(texts)
     except (ValueError, OSError) as e:
         print(f"오류: {e}")
         return 2
