@@ -1,14 +1,16 @@
-"""Export a trained run's projected item (or user) text vectors, the code that makes one from a new profile text, and
-the profile prompt with examples, for a service (Step 7).
+"""Export a trained run's projected item (or user, or aux) text vectors, the code that makes one from a new profile
+text, and the profile prompt with examples, for a service (Step 7).
 
-    python tools/export_text_vectors.py data/<domain>/train/<run> --examples <id>,<id>,... [--entity item|user]
+    python tools/export_text_vectors.py data/<domain>/train/<run> --examples <id>,<id>,... [--entity item|user|aux]
                                         [--device cuda]
 
 An item's projected text vector = the run's item text projection (best.pth, gcn.text_entity_proj: Linear
 1024 -> 1024, ReLU, Dropout, Linear 1024 -> 64; dropout off) on the item's profile text vector, L2-normalized.
 It is what the results reports' "recommend with projected text only" used. A user's is the same with the user text
-projection (gcn.text_user_proj, the same shape) on the user's profile text vector. --entity picks the side
-(default item); --examples are ids of that side. Writes <run>/export_text/ (item) or <run>/export_text_user/ (user):
+projection (gcn.text_user_proj, the same shape) on the user's profile text vector. An aux node's is the same with
+the items' projection (gcn.text_entity_proj projects every KG entity: items and aux nodes) on the aux's profile text
+vector; only for a run with the KG. --entity picks the side (default item); --examples are ids of that side. Writes
+<run>/export_text/ (item), <run>/export_text_user/ (user) or <run>/export_text_aux/ (aux):
 
     <side>_text_emb.f32    float32, little-endian, row-major [rows, 64], no header; rows in <side>_idx order
     <side>_ids.txt         line n = the original id of row n (the same file as export/<side>_ids.txt)
@@ -17,9 +19,9 @@ projection (gcn.text_user_proj, the same shape) on the user's profile text vecto
     profile_prompt.md      the side's profile prompt, the request settings, how the user message is built, examples
     manifest.json          the format, the run it came from, the checks below, file hashes
 
-The alignment loss samples users and KG entities together and fits the cosines between their projected text vectors
-to the cosines between their model vectors, so a user's and an item's projected vectors of the SAME run are
-comparable (cosine); vectors of different runs are not.
+The alignment loss samples users and KG entities (items and aux nodes) together and fits the cosines between their
+projected text vectors to the cosines between their model vectors, so the projected vectors of users, items and aux
+nodes of the SAME run are comparable (cosine); vectors of different runs are not.
 
 After writing, two checks; only when both pass does the folder appear:
     1. project_text.py with the written weights gives the written vectors from the run's text vectors.
@@ -28,7 +30,7 @@ After writing, two checks; only when both pass does the folder appear:
 A text-free run (text_rho and align_coef both 0) is refused: its projections were never trained.
 
 Exit codes: 0 done, 2 usage error (not a finished run, the folder already there, bad --examples, text-free run,
-encoder not available, no GPU), 3 tracking error (the inputs changed since training, a check failed).
+aux of a run without the KG, encoder not available, no GPU), 3 tracking error (the inputs changed since training, a check failed).
 
 Needs requirements-gpu.txt (as train.py) and transformers (as make_embeddings.py).
 """
@@ -57,11 +59,11 @@ POOLING_WORDS = {"cls": "CLS(첫 토큰 자리의 마지막 층 출력)", "mean"
 
 @dataclass(frozen=True)
 class Side:
-    name: str           # item / user: file names, prep list columns, profile stages
+    name: str           # item / user / aux: file names, prep list columns, profile stages
     folder: str         # output folder in the run
     proj: str           # the projection in model.gcn
-    count: str          # data.counts key
     word: str           # Korean word for messages and documents
+    proj_word: str      # the projection's name in the method line
 
     @property
     def files(self) -> tuple:
@@ -89,9 +91,10 @@ class Side:
         return Path("raw") / f"{self.name}_raw_profiles.jsonl"
 
 
-SIDES = {"item": Side("item", "export_text", "text_entity_proj", "item_num", "상품"),
-         "user": Side("user", "export_text_user", "text_user_proj", "user_num", "사용자")}
-ITEM, USER = SIDES["item"], SIDES["user"]
+SIDES = {"item": Side("item", "export_text", "text_entity_proj", "상품", "상품"),
+         "user": Side("user", "export_text_user", "text_user_proj", "사용자", "사용자"),
+         "aux": Side("aux", "export_text_aux", "text_entity_proj", "aux", "KG 노드(상품·aux 공용)")}
+ITEM, USER, AUX = SIDES["item"], SIDES["user"], SIDES["aux"]
 FILES = ITEM.files
 PROFILE_TEXTS, RAW_TEXTS = ITEM.profile_texts, ITEM.raw_texts
 
@@ -131,9 +134,22 @@ def encoder_settings(inputs) -> dict:
     return {k: config[k] for k in ENCODER_KEYS}
 
 
-def text_vectors(model_or_data, side: Side, n: int):
-    """The side's text vectors (encoder output) as the model holds them: users, or the first n KG entities (items)."""
-    return model_or_data.text_user_emb if side is USER else model_or_data.text_entity_emb[:n]
+def entity_rows(counts: dict, side: Side) -> slice:
+    """The side's rows among the KG entities (text_entity_emb): the items first, then the aux nodes."""
+    return slice(0, counts["item_num"]) if side is ITEM else slice(counts["item_num"], counts["entity_num"])
+
+
+def side_count(counts: dict, side: Side) -> int:
+    """How many rows the side has (data.counts). A run without the KG has no aux rows."""
+    if side is USER:
+        return counts["user_num"]
+    rows = entity_rows(counts, side)
+    return rows.stop - rows.start
+
+
+def text_vectors(model_or_data, side: Side, counts: dict):
+    """The side's text vectors (encoder output) as the model holds them: users, or the side's KG entity rows."""
+    return model_or_data.text_user_emb if side is USER else model_or_data.text_entity_emb[entity_rows(counts, side)]
 
 
 def projected_vectors(run: Path, meta: dict, data, device: str, side: Side = ITEM) -> tuple:
@@ -147,7 +163,7 @@ def projected_vectors(run: Path, meta: dict, data, device: str, side: Side = ITE
     model.eval()
     proj = getattr(model.gcn, side.proj)
     with torch.no_grad():
-        vectors = F.normalize(proj(text_vectors(model, side, data.counts[side.count])), dim=1)
+        vectors = F.normalize(proj(text_vectors(model, side, data.counts)), dim=1)
     weights = {"w1": proj[0].weight, "b1": proj[0].bias, "w2": proj[3].weight, "b2": proj[3].bias}
     return vectors.cpu().numpy(), {k: v.detach().cpu().numpy() for k, v in weights.items()}
 
@@ -188,6 +204,35 @@ def user_raw_rules(raw: dict) -> list:
         "- 투영망이 학습에서 본 사용자 글은 모두 아래 「결과」 같은 글(이 프롬프트의 답)이다."]
 
 
+def aux_raw_rules(raw: dict) -> list:
+    cap, seed = raw["config"]["aux_item_cap"], raw["config"]["seed"]
+    word = raw.get("domain_file", {}).get(mp.AUX_ITEMS_WORD, mp.DEFAULT_AUX_ITEMS_WORD)
+    return [
+        f"1. 첫 줄은 `Entity name '<aux 이름>' is associated with the following {word}:`이다.",
+        "2. 그 aux가 꼬리(tail)인 상품 → aux 트리플의 상품들을 item_id 순으로 정렬한다 (한 상품은 한 번). 그 수가"
+        f" {cap}개보다 많으면 Python `random.Random(\"{seed}:aux:<aux_id>\").sample(정렬한 목록, {cap})`으로 {cap}개를 고르고,"
+        " sample이 돌려준 순서대로 쓴다.",
+        "3. 상품마다 줄을 바꿔 `- `, 그 상품과 이 aux를 잇는 트리플마다 relations 파일의 `reverse_sentence` 한 문장 (관계 번호"
+        " 순서. `{tail}`에는 aux 이름, `{head}`에는 상품 이름, 이름은 작은따옴표로 감싸고 문장은 마침표 하나로 끝난다), 공백, 그리고"
+        " 그 상품의 LLM 프로필 (상품 프로필 프롬프트의 결과, 그대로)을 쓴다.",
+        "4. aux → aux 트리플이 있으면 마지막 줄에 그 문장들을 공백 하나로 이어 쓴다: 이 aux가 머리(head)인 트리플은 관계마다"
+        " `sentence` 한 문장 (꼬리는 이름순, `'A', 'B', and 'C'`처럼 잇는다), 그 뒤에 이 aux가 꼬리인 트리플마다"
+        " `reverse_sentence` 한 문장 (관계 번호, 머리 이름 순서).", "",
+        f"- 이 프로필에서 이어진 상품이 {cap}개를 넘어 무작위로 고른 aux: {raw['stats']['aux_sampled']:,}개.",
+        "- 투영망이 학습에서 본 aux 글은 모두 아래 「결과」 같은 글(이 프롬프트의 답)이다."]
+
+
+RAW_RULES = {"item": item_raw_rules, "user": user_raw_rules, "aux": aux_raw_rules}
+
+
+def example_title(row: dict, side: Side) -> str:
+    """An example's heading after its number: the name (items, aux), the aux type, the id."""
+    if side is USER:
+        return f"({side.id} {row[side.id]})"
+    kind = f"{row.get('aux_type', '')}, " if side is AUX else ""
+    return f"{row.get('name', '')} ({kind}{side.id} {row[side.id]})"
+
+
 def profile_prompt(inputs, meta: dict, rows: list, examples: list, side: Side = ITEM) -> str:
     """profile_prompt.md: the side's LLM prompt and settings of the run's profile, the raw profile rules, examples."""
     stages = tr.read_json(inputs.profile_dir / "meta.json")["stages"]
@@ -202,14 +247,13 @@ def profile_prompt(inputs, meta: dict, rows: list, examples: list, side: Side = 
         "## 요청 설정", "", fence(json.dumps(llm["config"], ensure_ascii=False, indent=2)), "",
         "## 프롬프트 (시스템 프롬프트, 그대로)", "", fence(llm["prompt"]), "",
         "## 원재료 글 (사용자 메시지) 만드는 규칙", "",
-        *(user_raw_rules(raw) if side is USER else item_raw_rules(raw)),
+        *RAW_RULES[side.name](raw),
         "- 같은 원재료 글을 다시 보내도 LLM의 답은 조금씩 다를 수 있다. 그래서 다시 만든 프로필의 벡터도 지금 벡터와 조금 다르다.",
         "- 새 프로필 글의 64차원 벡터는 `project_text.py`로 만든다 (`manifest.json` 참고).", "",
         f"## 예시 {len(examples)}개", ""]
     for k, entity_id in enumerate(examples, 1):
         i = row[entity_id]
-        name = f"{rows[i].get('name', '')} " if side is ITEM else ""
-        lines += [f"### 예시 {k}. {name}({side.id} {entity_id})", "",
+        lines += [f"### 예시 {k}. {example_title(rows[i], side)}", "",
                   "입력 (원재료 글):", "", fence(raw_texts[i]), "", "결과 (프로필):", "", fence(llm_texts[i]), ""]
     return "\n".join(lines)
 
@@ -247,17 +291,18 @@ def check(folder: Path, n: int, text_vectors, texts: list, device: str, log, sid
 
 def method_line(meta: dict, weights: dict, settings: dict, side: Side = ITEM) -> str:
     hidden, dim_in = weights["w1"].shape
-    return (f"학습 {meta['run']}의 best.pth(epoch {meta['best_epoch']})에서 {side.word} 텍스트 투영망({dim_in}→{hidden}, ReLU,"
+    return (f"학습 {meta['run']}의 best.pth(epoch {meta['best_epoch']})에서 {side.proj_word} 텍스트 투영망({dim_in}→{hidden}, ReLU,"
             f" →{weights['w2'].shape[0]})의 마지막 층 출력을 dropout을 끄고 계산한 뒤 L2 정규화함. 입력은 프로필 글의"
             f" {settings['model']} {POOLING_WORDS.get(settings['pooling'], settings['pooling'])} 벡터({dim_in}차원,"
             f" 정규화 {'함' if settings['normalize'] else '안 함'}, 최대 {settings['max_length']}토큰)")
 
 
 def score_note(side: Side) -> str:
-    other = USER if side is ITEM else ITEM
+    others = ", ".join(f"{s.word} 투영 벡터({s.folder}/{s.files[2]})" for s in SIDES.values() if s is not side)
+    shared = (f" 상품과 aux는 같은 투영망이다 ({ITEM.files[2]}와 {AUX.files[2]}는 같은 가중치)." if side is not USER else "")
     return (f"길이 1인 벡터라 내적 = 코사인. 같은 학습(modelVersion)의 투영 벡터끼리 비교한다: {side.word}끼리, 또는 같은 학습의"
-            f" {other.word} 투영 벡터({other.folder}/{other.files[2]})와. 정렬 학습이 사용자와 KG 노드(상품 포함)를 섞어 뽑아, 투영"
-            " 벡터끼리의 코사인을 학습 벡터끼리의 코사인에 맞추도록 학습했다. 다른 학습의 투영 벡터, item_emb.f32, user_emb.f32와는"
+            f" {others}와.{shared} 정렬 학습이 사용자와 KG 노드(상품, aux)를 섞어 뽑아, 투영 벡터끼리의 코사인을 학습 벡터끼리의"
+            " 코사인에 맞추도록 학습했다. 다른 학습의 투영 벡터, export/의 학습 벡터(user_emb.f32, item_emb.f32, aux_emb.f32)와는"
             " 섞어 내적하지 않는다")
 
 
@@ -292,7 +337,8 @@ def manifest(run: Path, meta: dict, n: int, weights: dict, settings: dict, examp
 
 
 def export(run: Path, examples_arg: str, device: str, log=print, side: Side = ITEM) -> Path:
-    """Write <run>/export_text/ or <run>/export_text_user/ (see the module docstring). Returns the folder."""
+    """Write <run>/export_text/, export_text_user/ or export_text_aux/ (see the module docstring). Returns the
+    folder."""
     meta = ee.read_run(run)
     out, tmp = run / side.folder, run / f".{side.folder}.tmp"
     if out.exists():
@@ -301,13 +347,15 @@ def export(run: Path, examples_arg: str, device: str, log=print, side: Side = IT
         raise ee.UsageError("텍스트를 쓰지 않은 학습입니다 (text_rho, align_coef 0): 투영망이 학습되지 않았습니다")
     inputs = ee.load_inputs(run, meta)
     data = tr.load_data(inputs, device, meta["config"])     # the run's options (kg, history_days) build the same model
-    n = data.counts[side.count]
+    n = side_count(data.counts, side)
+    if not n:
+        raise ee.UsageError(f"KG를 쓰지 않은 학습이라 (설정 kg false) {side.word} 노드가 없습니다")
     rows = ee.read_list(inputs.prep_dir / side.list_file, side.idx, n)
     examples = parse_examples(examples_arg, rows, side)
     texts = profile_texts(inputs, rows, side)
     settings = encoder_settings(inputs)
     vectors, weights = projected_vectors(run, meta, data, device, side)
-    encoded = text_vectors(data, side, n).cpu().numpy()
+    encoded = text_vectors(data, side, data.counts).cpu().numpy()
     log(f"벡터: {side.word} {vectors.shape}")
 
     ids = side.files[1]
@@ -332,7 +380,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--examples", required=True,
                    help=f"ids of the side for profile_prompt.md, comma-separated (1-{MAX_EXAMPLES})")
     p.add_argument("--entity", choices=sorted(SIDES), default="item",
-                   help="item (export_text/, default) or user (export_text_user/)")
+                   help="item (export_text/, default), user (export_text_user/) or aux (export_text_aux/)")
     p.add_argument("--device", default="cuda", help="cuda or cpu (default cuda)")
     return p.parse_args(argv)
 

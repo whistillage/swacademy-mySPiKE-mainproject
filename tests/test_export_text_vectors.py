@@ -18,7 +18,7 @@ import make_embeddings as me  # noqa: E402
 import make_profiles as mp  # noqa: E402
 import train as tr  # noqa: E402
 from test_make_embeddings_encode import SETTINGS, TEXTS, save_model_dir, tiny_encoder, tiny_model  # noqa: E402
-from test_train import DIM, N_ITEMS, N_USERS, NO_TEXT, TOY, Ours, write_config  # noqa: E402
+from test_train import AUX_IDS, DIM, N_ENTITIES, N_ITEMS, N_USERS, NO_TEXT, TOY, Ours, write_config  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
 import export_embeddings as ee  # noqa: E402
@@ -31,6 +31,7 @@ ENCODER = {"model": "toy/encoder", "revision": "r0", "weights_file": "pytorch_mo
            "pooling": "cls", "normalize": False, "max_length": 16, "dtype": "float32"}
 PROMPT = "Describe the product in one paragraph."
 USER_PROMPT = "Describe the shopper's taste in one paragraph."
+AUX_PROMPT = "Describe what the entity means for the products."
 
 
 def jsonl(path: Path, rows: list):
@@ -39,8 +40,9 @@ def jsonl(path: Path, rows: list):
 
 
 def trained(tmp_path: Path, config: dict = TOY):
-    """A toy domain whose profile has item and user texts ("profile <idx>", raw: "raw <idx>" / "user raw <idx>") and
-    their stage records, and one finished run. The toy text vector of item i (user u) is [i, i, ...] (test_train.Ours)."""
+    """A toy domain whose profile has item, user and aux texts ("profile <n>", raw: "raw <idx>" / "user raw <idx>" /
+    "aux raw <idx>") and their stage records, and one finished run. The toy text vector of item i (user u) is
+    [i, i, ...], of aux a [8 + a, ...] (its node number, test_train.Ours): aux a's profile is "profile <8 + a>"."""
     ours = Ours(tmp_path)
     (ours.prep / "user_list.csv").write_text(
         "user_id,user_idx\n" + "".join(f"{USER_IDS[u]},{u}\n" for u in reversed(range(N_USERS))))
@@ -52,8 +54,14 @@ def trained(tmp_path: Path, config: dict = TOY):
         jsonl(ours.profile / folder / f"user_{folder}_profiles.jsonl",
               [{"user_idx": u, "user_id": USER_IDS[u], "text": f"{'user raw' if folder == 'raw' else word} {u}"}
                for u in range(N_USERS)])
+        jsonl(ours.profile / folder / f"aux_{folder}_profiles.jsonl",
+              [{"aux_idx": a, "aux_id": AUX_IDS[a], "text": f"aux raw {a}" if folder == "raw" else f"profile {N_ITEMS + a}"}
+               for a in range(N_ENTITIES)])
     stages = {"item_raw": {"config": {"seed": 2020, "item_review_cap": 5}, "stats": {"items_without_reviews": 1}},
               "item_llm": {"config": {"model": "toy-llm", "max_tokens": 9}, "prompt": PROMPT},
+              "aux_raw": {"config": {"seed": 2020, "aux_item_cap": 4}, "domain_file": {"aux_items_word": "products"},
+                          "stats": {"aux_sampled": 1}},
+              "aux_llm": {"config": {"model": "toy-llm", "max_tokens": 5}, "prompt": AUX_PROMPT},
               "user_raw": {"config": {"seed": 2020, "user_item_cap": 5, "user_review_mode": "all"},
                            "stats": {"users_sampled": 2}},
               "user_llm": {"config": {"model": "toy-llm", "max_tokens": 7}, "prompt": USER_PROMPT}}
@@ -62,7 +70,7 @@ def trained(tmp_path: Path, config: dict = TOY):
     ours.write_emb_meta(config={**ENCODER, "batch_size": 64, "source": "llm"},
                         inputs={"meta.json": mp.file_hash(ours.profile / "meta.json"),
                                 **{f"llm/{s}_llm_profiles.jsonl": mp.file_hash(ours.profile / "llm" / f"{s}_llm_profiles.jsonl")
-                                   for s in ("item", "user")}})
+                                   for s in ("item", "aux", "user")}})
     assert tr.main(ours.args(write_config(tmp_path / "toy.json", config))) == 0
     [run] = list((ours.domain / "train").iterdir())
     return ours, run
@@ -166,6 +174,59 @@ def test_export_user(tmp_path, fake_encoder):
     assert et.main([str(run), "--entity", "user", "--examples", USER_IDS[0], "--device", "cpu"]) == 2   # only once
 
 
+def test_export_aux(tmp_path, fake_encoder):
+    """--entity aux: the items' projection (one for every KG entity) on the aux rows of the entity text vectors."""
+    ours, run = trained(tmp_path)
+    assert ee.main([str(run), "--device", "cpu"]) == 0                  # export/aux_ids.txt is compared too
+    assert et.main([str(run), "--examples", ITEM_IDS[0], "--device", "cpu"]) == 0
+    assert et.main([str(run), "--entity", "aux", "--examples", f"{AUX_IDS[3]},{AUX_IDS[0]}", "--device", "cpu"]) == 0
+    out = run / "export_text_aux"
+    assert sorted(p.name for p in out.iterdir()) == sorted([*et.AUX.files, "manifest.json"])
+    assert et.AUX.files == ("aux_text_emb.f32", "aux_ids.txt", "text_proj_aux.npz", "project_text.py",
+                            "profile_prompt.md")
+
+    vectors = np.fromfile(out / "aux_text_emb.f32", dtype="<f4").reshape(N_ENTITIES, -1)
+    state = torch.load(run / "best.pth", map_location="cpu")
+    text = np.array([[float(N_ITEMS + a)] * DIM for a in range(N_ENTITIES)])
+    assert np.allclose(vectors, by_hand(state, text), atol=1e-6)        # the item (entity) projection
+    assert (out / "aux_ids.txt").read_bytes() == (run / "export" / "aux_ids.txt").read_bytes()
+    assert (out / "aux_ids.txt").read_text(encoding="utf-8").splitlines() == AUX_IDS       # aux_idx order
+    weights, settings = pt.read_weights(out / "text_proj_aux.npz")
+    item_weights, _ = pt.read_weights(run / "export_text" / "text_proj_item.npz")
+    assert settings == ENCODER and all(np.array_equal(weights[k], item_weights[k]) for k in ("w1", "b1", "w2", "b2"))
+    projector = pt.TextProjector(out / "text_proj_aux.npz", device="cpu")
+    assert np.allclose(projector.vectors([f"profile {N_ITEMS + a}" for a in range(N_ENTITIES)]), vectors, atol=1e-6)
+
+    md = (out / "profile_prompt.md").read_text(encoding="utf-8")
+    assert md.startswith("# aux 프로필 프롬프트") and AUX_PROMPT in md and PROMPT not in md and USER_PROMPT not in md
+    assert '"max_tokens": 5' in md and "2020:aux:<aux_id>" in md and "sample(정렬한 목록, 4)" in md
+    assert "is associated with the following products:" in md and "고른 aux: 1개" in md
+    first, second = f"Aux 3, toy (brand, aux_id {AUX_IDS[3]})", f"Aux 0, toy (style, aux_id {AUX_IDS[0]})"
+    assert md.index(first) < md.index("aux raw 3") < md.index(f"profile {N_ITEMS + 3}") < md.index(second)
+    assert "aux raw 1" not in md
+
+    m = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    assert (m["modelVersion"], m["normalized"], m["score"], m["auxs"]["rows"]) == (run.name, True, "cosine", N_ENTITIES)
+    assert "items" not in m and m["profilePrompt"]["examples"] == [AUX_IDS[3], AUX_IDS[0]]
+    assert "KG 노드(상품·aux 공용) 텍스트 투영망" in m["method"] and "export/aux_emb.f32와 다른 벡터" in m["vector"]
+    assert "export_text/text_proj_item.npz" in m["scoreNote"] and "export_text_user/text_proj_user.npz" in m["scoreNote"]
+    assert "text_proj_item.npz와 text_proj_aux.npz는 같은 가중치" in m["scoreNote"]
+    assert m["source"]["profileTexts"] == "llm/aux_llm_profiles.jsonl" and m["projection"]["weights"] == "text_proj_aux.npz"
+    assert m["check"]["fromTexts"]["maxAbsDiff"] <= et.TEXTS_TOLERANCE
+    assert m["sha256"] == {name: mp.file_hash(out / name) for name in et.AUX.files}
+    item_manifest = json.loads((run / "export_text" / "manifest.json").read_text(encoding="utf-8"))
+    assert "export_text_aux/text_proj_aux.npz" in item_manifest["scoreNote"]
+
+    assert et.main([str(run), "--entity", "aux", "--examples", AUX_IDS[0], "--device", "cpu"]) == 2     # only once
+
+
+def test_aux_of_a_run_without_kg_is_refused(tmp_path, fake_encoder, capsys):
+    _, run = trained(tmp_path, {**TOY, "kg": False})
+    assert et.main([str(run), "--entity", "aux", "--examples", AUX_IDS[0], "--device", "cpu"]) == 2
+    assert "KG를 쓰지 않은 학습이라 (설정 kg false) aux 노드가 없습니다" in capsys.readouterr().out
+    assert not (run / "export_text_aux").exists()
+
+
 def test_text_free_run_is_refused(tmp_path, capsys):
     _, run = trained(tmp_path, {**TOY, **NO_TEXT})
     assert et.main([str(run), "--examples", ITEM_IDS[0], "--device", "cpu"]) == 2
@@ -175,12 +236,13 @@ def test_text_free_run_is_refused(tmp_path, capsys):
 @pytest.mark.parametrize("entity, examples, message", [
     ("item", "nope", "item_list에 없는"), ("item", f"{ITEM_IDS[0]},{ITEM_IDS[0]}", "서로 다른"),
     ("user", ITEM_IDS[0], "user_list에 없는"),                                # an item id for the user side
+    ("aux", ITEM_IDS[0], "aux_list에 없는"),                                  # and for the aux side
 ])
 def test_bad_examples(tmp_path, fake_encoder, capsys, entity, examples, message):
     _, run = trained(tmp_path)
     assert et.main([str(run), "--entity", entity, "--examples", examples, "--device", "cpu"]) == 2
     assert message in capsys.readouterr().out
-    assert not (run / "export_text").exists() and not (run / "export_text_user").exists()
+    assert not any((run / s.folder).exists() for s in et.SIDES.values())
 
 
 def test_a_failed_check_leaves_nothing(tmp_path, fake_encoder, monkeypatch, capsys):
@@ -201,6 +263,10 @@ def test_profile_texts_not_the_embedded_ones(tmp_path, fake_encoder, capsys):
     assert "임베딩을 만든 파일이 아닙니다" in capsys.readouterr().out
     assert et.main([str(run), "--entity", "user", "--examples", USER_IDS[0], "--device", "cpu"]) == 3
     assert "user_llm_profiles.jsonl이 없거나 임베딩을 만든 파일이 아닙니다" in capsys.readouterr().out
+    jsonl(ours.profile / "llm" / "aux_llm_profiles.jsonl",
+          [{"aux_idx": a, "aux_id": AUX_IDS[a], "text": f"profile {N_ITEMS + a} again"} for a in range(N_ENTITIES)])
+    assert et.main([str(run), "--entity", "aux", "--examples", AUX_IDS[0], "--device", "cpu"]) == 3
+    assert "aux_llm_profiles.jsonl이 없거나 임베딩을 만든 파일이 아닙니다" in capsys.readouterr().out
 
 
 # ---------------------------------------------------------------- project_text.py alone
