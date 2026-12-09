@@ -1,4 +1,4 @@
-"""Export a trained run's final user and item vectors for a service (Step 7), with the rest of the serving bundle
+"""Export a trained run's final user, item and aux vectors for a service (Step 7), with the rest of the serving bundle
 the recommendation server reads (Step 8).
 
     python tools/export_embeddings.py data/<domain>/train/<run> [--device cuda] [--top 5]
@@ -8,18 +8,25 @@ evaluates: SPiKE.generate() with the run's best.pth. Writes <run>/export/:
 
     user_emb.f32, item_emb.f32   float32, little-endian, row-major [rows, dim], no header
     user_ids.txt, item_ids.txt   line n = the original id (raw data) of row n
+    aux_emb.f32, aux_ids.txt     the same for the aux nodes; only for a run with the KG (config kg true)
     sample_scores.csv            3 users (few, middle, many train items) x their top items, with scores
     purchases.txt                line n = the item rows user row n bought (train, valid, test), ascending
     items.csv, kg.csv,           the data spec's files, rebuilt from the run's prep: only the items the model
     auxs.csv, relations.csv      knows, items.csv row n = item row n
-    manifest.json                the format (formatVersion 2), the run it came from, the check below, file hashes
+    manifest.json                the format (formatVersion 2), the run it came from, the checks below, file hashes
+
+The aux vectors are the aux rows of the same computation (SPiKE.generate_all). Training never scores a user
+against an aux node (the BPR loss scores users against items); the alignment loss fits the cosines between the
+length-1 vectors of users, items and aux nodes to the cosines of their text vectors. So an aux vector is compared
+with item and user vectors by cosine, not by the dot product (manifest auxs.note).
 
 Before exporting, the run's inputs must still have the hashes in its meta.json. After writing, the files are
 read back and the test Recall / NDCG are computed again from them (train.evaluate); they must match the
-run's meta.json. Only then does export/ appear, so an export/ folder is always a checked one. Reads the rest.
+run's meta.json, and the aux vectors read back must be the model's. Only then does export/ appear, so an
+export/ folder is always a checked one. Reads the rest.
 
 Exit codes: 0 done, 2 usage error (not a finished run, export/ already there, no GPU), 3 tracking error
-(the inputs changed since training, the files do not give the run's scores).
+(the inputs changed since training, the files do not give the run's scores or the model's aux vectors).
 
 Needs requirements-gpu.txt (as train.py).
 """
@@ -37,13 +44,20 @@ import train as tr  # noqa: E402
 
 TOLERANCE = 1e-4                        # largest |test metric from the files - test metric in meta.json|
 SAMPLE_QUANTILES = (0.1, 0.5, 0.9)      # sample users: few, middle, many train items
-FORMAT_VERSION = 2                      # 2: the serving bundle files added (Step 8)
+FORMAT_VERSION = 2                      # 2: the serving bundle files added (Step 8). The aux files came later
+                                        # (Step 7, supplement v2) as extra files: a reader of 2 that does not know
+                                        # them still reads the folder, so the number stayed
 SPEC_COLUMNS = {"items.csv": ("item_id", "name"),               # the data spec's columns, in its order
                 "kg.csv": ("head_type", "head", "relation", "tail_type", "tail"),
                 "auxs.csv": ("aux_id", "name", "aux_type"),
                 "relations.csv": ("relation", "head_type", "tail_type", "sentence", "reverse_sentence")}
 FILES = ("user_emb.f32", "item_emb.f32", "user_ids.txt", "item_ids.txt", "sample_scores.csv", "purchases.txt",
          *SPEC_COLUMNS)
+AUX_FILES = ("aux_emb.f32", "aux_ids.txt")     # only for a run with aux nodes (the KG on)
+AUX_NOTE = ("aux 벡터 = 같은 계산(사용자·상품 벡터를 만든 전파)의 KG 노드 중 상품이 아닌 것. 학습은 사용자와 aux의 점수를 매기지 "
+            "않았다 (점수 학습은 사용자·상품만). 정렬 학습이 사용자·상품·aux 벡터를 길이 1로 만든 뒤의 코사인을 그 텍스트 벡터의 "
+            "코사인에 맞추도록 학습했으므로, aux는 상품·사용자 벡터와 코사인으로 비교한다 (내적 순위로 쓰지 않는다). "
+            "aux_ids.txt의 n번째 줄 = auxs.csv의 n번째 행")
 
 
 class UsageError(Exception):
@@ -86,7 +100,8 @@ def read_list(file: Path, idx_column: str, n: int) -> list:
 
 
 def final_vectors(run: Path, meta: dict, data, device: str):
-    """SPiKE.generate() with best.pth: (users [n_users, dim], items [n_items, dim]) as float32 numpy."""
+    """SPiKE.generate_all() with best.pth: (users [n_users, dim], items [n_items, dim], aux [n_aux, dim]) as
+    float32 numpy; generate() gives the first two. A run without the KG has no aux rows."""
     import torch
     from spike_model import SPiKE
 
@@ -94,8 +109,9 @@ def final_vectors(run: Path, meta: dict, data, device: str):
     model.load_state_dict(torch.load(run / "best.pth", map_location=device))
     model.eval()
     with torch.no_grad():
-        users, items = model.generate()
-    return users.cpu().numpy(), items.cpu().numpy()
+        users, entities = model.generate_all()
+    n_items = data.counts["item_num"]
+    return users.cpu().numpy(), entities[:n_items].cpu().numpy(), entities[n_items:].cpu().numpy()
 
 
 def read_vectors(file: Path, rows: int):
@@ -195,14 +211,24 @@ def spec_tables(prep_dir: Path, item_list: list) -> dict:
     return tables
 
 
-def write_files(folder: Path, users, items, user_list: list, item_list: list, samples: list, purchases: str,
+def write_files(folder: Path, users, items, aux, user_list: list, item_list: list, samples: list, purchases: str,
                 tables: dict):
+    """The files of FILES, and of AUX_FILES when there are aux rows (aux ids = auxs.csv's, the prep's aux_list
+    in index order)."""
     import numpy as np
     folder.mkdir()
-    for name, vectors in (("user_emb.f32", users), ("item_emb.f32", items)):
-        np.ascontiguousarray(vectors, dtype="<f4").tofile(folder / name)
-    for name, rows, column in (("user_ids.txt", user_list, "user_id"), ("item_ids.txt", item_list, "item_id")):
-        (folder / name).write_text("".join(r[column] + "\n" for r in rows), encoding="utf-8", newline="\n")
+    vectors = [("user_emb.f32", users), ("item_emb.f32", items)]
+    ids = [("user_ids.txt", [r["user_id"] for r in user_list]), ("item_ids.txt", [r["item_id"] for r in item_list])]
+    if len(aux):
+        aux_ids = [r["aux_id"] for r in tables["auxs.csv"]]
+        if len(aux_ids) != len(aux):
+            raise mp.TrackingError(f"aux 벡터 {len(aux):,}행과 prep aux_list.csv {len(aux_ids):,}행의 수가 다릅니다")
+        vectors.append(("aux_emb.f32", aux))
+        ids.append(("aux_ids.txt", aux_ids))
+    for name, array in vectors:
+        np.ascontiguousarray(array, dtype="<f4").tofile(folder / name)
+    for name, column in ids:
+        (folder / name).write_text("".join(i + "\n" for i in column), encoding="utf-8", newline="\n")
     (folder / "purchases.txt").write_text(purchases, encoding="utf-8", newline="\n")
     tables = {"sample_scores.csv": samples, **tables}
     for name, rows in tables.items():
@@ -213,9 +239,12 @@ def write_files(folder: Path, users, items, user_list: list, item_list: list, sa
             w.writerows(rows)
 
 
-def manifest(run: Path, meta: dict, dim: int, n_users: int, n_items: int, top: int, check: dict, hashes: dict,
-             tables: dict) -> dict:
+def manifest(run: Path, meta: dict, dim: int, n_users: int, n_items: int, n_aux: int, top: int, check: dict,
+             hashes: dict, tables: dict) -> dict:
     git = mp.git_info()
+    auxs = {"auxs": {"vectors": "aux_emb.f32", "ids": "aux_ids.txt", "rows": n_aux, "score": "cosine",
+                     "note": AUX_NOTE}} if n_aux else {}
+    aux_check = {"auxFromFiles": {"maxAbsDiff": check["aux"]}} if n_aux else {}
     return {
         "formatVersion": FORMAT_VERSION,
         "modelVersion": run.name,
@@ -227,7 +256,8 @@ def manifest(run: Path, meta: dict, dim: int, n_users: int, n_items: int, top: i
         "dtype": "float32", "byteOrder": "little", "layout": "row-major", "dim": dim,
         "users": {"vectors": "user_emb.f32", "ids": "user_ids.txt", "rows": n_users},
         "items": {"vectors": "item_emb.f32", "ids": "item_ids.txt", "rows": n_items},
-        "idsNote": "ids 파일의 n번째 줄이 벡터 파일 n번째 행의 원래 ID다 (원본 데이터의 user_id, item_id)",
+        **auxs,
+        "idsNote": "ids 파일의 n번째 줄이 벡터 파일 n번째 행의 원래 ID다 (원본 데이터의 user_id, item_id, aux_id)",
         "sample": {"file": "sample_scores.csv", "users": "train 상품 수가 적은·중간·많은 사용자 3명 (10%, 50%, 90% 지점)",
                    "top": top, "excluded": "그 사용자가 데이터(train, valid, test)에서 산 상품",
                    "scoreNote": "float32 벡터를 float64로 내적한 값"},
@@ -241,7 +271,7 @@ def manifest(run: Path, meta: dict, dim: int, n_users: int, n_items: int, top: i
                    "config": meta["config_file"], "bestEpoch": meta["best_epoch"],
                    "trainGitCommit": meta["env"]["git_commit"], "test": meta["test"]},
         "export": {"tool": "tools/export_embeddings.py", "gitCommit": git["git_commit"], "gitDirty": git["git_dirty"]},
-        "check": {"testFromFiles": check["files"], "maxAbsDiff": check["diff"], "tolerance": TOLERANCE},
+        "check": {"testFromFiles": check["files"], "maxAbsDiff": check["diff"], "tolerance": TOLERANCE, **aux_check},
         "sha256": hashes,
     }
 
@@ -259,13 +289,14 @@ def export(run: Path, device: str, top: int, log=print) -> Path:
     item_list = read_list(inputs.prep_dir / "item_list.csv", "item_idx", n_items)
     tables = spec_tables(inputs.prep_dir, item_list)
     purchases = purchase_lines(data, n_users)
-    users, items = final_vectors(run, meta, data, device)
-    log(f"벡터: 사용자 {users.shape}, 상품 {items.shape}")
+    users, items, aux = final_vectors(run, meta, data, device)
+    n_aux = len(aux)
+    log(f"벡터: 사용자 {users.shape}, 상품 {items.shape}, aux {aux.shape}")
 
     shutil.rmtree(tmp, ignore_errors=True)
     try:
         samples = sample_rows(users, items, data, user_list, item_list, top)
-        write_files(tmp, users, items, user_list, item_list, samples, purchases, tables)
+        write_files(tmp, users, items, aux, user_list, item_list, samples, purchases, tables)
         back_users, back_items = read_vectors(tmp / "user_emb.f32", n_users), read_vectors(tmp / "item_emb.f32", n_items)
         files = metrics_from_files(back_users, back_items, data, meta, device)
         diff = max(abs(files[k] - meta["test"][k]) for k in meta["test"])
@@ -273,9 +304,17 @@ def export(run: Path, device: str, top: int, log=print) -> Path:
         if diff > TOLERANCE:
             raise mp.TrackingError(f"내보낸 벡터로 계산한 test 점수가 meta.json과 다릅니다 (최대 차이 {diff:.2e}): "
                                    f"{files} / {meta['test']}")
-        hashes = {name: mp.file_hash(tmp / name) for name in FILES}
-        doc = manifest(run, meta, users.shape[1], n_users, n_items, top, {"files": files, "diff": diff}, hashes,
-                       tables)
+        aux_diff = None
+        if n_aux:
+            import numpy as np
+            back_aux = read_vectors(tmp / "aux_emb.f32", n_aux)
+            aux_diff = float(np.abs(back_aux - aux).max()) if back_aux.shape == aux.shape else float("inf")
+            log(f"확인: 파일에서 다시 읽은 aux 벡터와 모델 출력의 차이 최대 {aux_diff:.2e}")
+            if aux_diff != 0:
+                raise mp.TrackingError(f"aux_emb.f32를 다시 읽은 벡터가 모델 출력과 다릅니다 (최대 차이 {aux_diff:.2e})")
+        hashes = {name: mp.file_hash(tmp / name) for name in (*FILES, *(AUX_FILES if n_aux else ()))}
+        doc = manifest(run, meta, users.shape[1], n_users, n_items, n_aux, top,
+                       {"files": files, "diff": diff, "aux": aux_diff}, hashes, tables)
         mp.write_atomic(tmp / "manifest.json", json.dumps(doc, ensure_ascii=False, indent=2) + "\n")
         tmp.rename(out)
     finally:

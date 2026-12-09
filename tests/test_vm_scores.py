@@ -137,7 +137,7 @@ def test_cold_scores(toy):
     _, w = etv.projected_vectors(run, meta, data, "cpu", etv.USER)
     v = np.maximum(toy.profile_vectors @ w["w1"].T + w["b1"], 0) @ w["w2"].T + w["b2"]
     text = (v / np.linalg.norm(v, axis=1, keepdims=True)) @ items.T
-    users, model_items = ee.final_vectors(run, meta, data, "cpu")
+    users, model_items, _ = ee.final_vectors(run, meta, data, "cpu")
     for k, (t, its) in enumerate((("MKT_XX_2025Q4", [4, 5]), ("MKT_YY_2025Q4", [6, 7]))):
         nearest = [USERS.index(u) for u in EXPECTED_NEIGHBORS[t]]
         similar = model_items.astype(np.float64) @ users[nearest].astype(np.float64).mean(axis=0)

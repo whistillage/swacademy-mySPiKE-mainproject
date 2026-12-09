@@ -410,7 +410,9 @@ class SPiKE(nn.Module):
         }
         return rec_loss + align_loss, loss_dict
 
-    def generate(self):
+    def generate_all(self):
+        """generate() with every KG entity: (users, entities = the items, then the aux nodes). Ours (Step 7):
+        tools/export_embeddings.py exports the aux rows too."""
         user_emb = self.all_embed[:self.n_users, :]
         item_emb = self.all_embed[self.n_users:, :]
 
@@ -424,6 +426,10 @@ class SPiKE(nn.Module):
                                         text_user_emb=self.text_user_emb,
                                         text_entity_emb=self.text_entity_emb)[:2]
 
+        return user_emb, entity_emb
+
+    def generate(self):
+        user_emb, entity_emb = self.generate_all()
         return user_emb, entity_emb[:self.n_items]
 
     def rating(self, u_emb, i_emb):

@@ -50,17 +50,20 @@ def test_export(tmp_path):
     ours, run = trained(tmp_path)
     assert ee.main([str(run), "--device", "cpu", "--top", "2"]) == 0
     out = run / "export"
-    assert sorted(p.name for p in out.iterdir()) == sorted([*ee.FILES, "manifest.json"])
+    assert sorted(p.name for p in out.iterdir()) == sorted([*ee.FILES, *ee.AUX_FILES, "manifest.json"])
 
     meta = json.loads((run / "meta.json").read_text(encoding="utf-8"))
     data = tr.load_data(ours.inputs(), "cpu")
-    model_users, model_items = ee.final_vectors(run, meta, data, "cpu")
+    model_users, model_items, model_aux = ee.final_vectors(run, meta, data, "cpu")
     users = np.fromfile(out / "user_emb.f32", dtype="<f4").reshape(N_USERS, -1)
     items = np.fromfile(out / "item_emb.f32", dtype="<f4").reshape(N_ITEMS, -1)
-    assert users.shape == (N_USERS, TOY["embedding_size"])
+    aux = np.fromfile(out / "aux_emb.f32", dtype="<f4").reshape(N_ENTITIES, -1)
+    assert users.shape == (N_USERS, TOY["embedding_size"]) and aux.shape == (N_ENTITIES, TOY["embedding_size"])
     assert np.array_equal(users, model_users) and np.array_equal(items, model_items)
+    assert np.array_equal(aux, model_aux)
     assert (out / "user_ids.txt").read_text(encoding="utf-8").splitlines() == USER_IDS     # index order
     assert (out / "item_ids.txt").read_text(encoding="utf-8").splitlines() == ITEM_IDS
+    assert (out / "aux_ids.txt").read_text(encoding="utf-8").splitlines() == AUX_IDS       # = auxs.csv's rows
 
     purchases = (out / "purchases.txt").read_text(encoding="utf-8").splitlines()
     assert purchases == [" ".join(map(str, sorted(ee.bought(data, u)))) for u in range(N_USERS)]
@@ -84,7 +87,10 @@ def test_export(tmp_path):
                                        "relations.csv": len(RELATIONS)}
     assert m["source"]["test"] == meta["test"] and m["check"]["maxAbsDiff"] <= ee.TOLERANCE
     assert m["check"]["testFromFiles"] == pytest.approx(meta["test"], abs=ee.TOLERANCE)
-    assert m["sha256"] == {name: mp.file_hash(out / name) for name in ee.FILES}
+    assert m["check"]["auxFromFiles"] == {"maxAbsDiff": 0.0}
+    assert m["auxs"] == {"vectors": "aux_emb.f32", "ids": "aux_ids.txt", "rows": N_ENTITIES, "score": "cosine",
+                         "note": ee.AUX_NOTE}
+    assert m["sha256"] == {name: mp.file_hash(out / name) for name in (*ee.FILES, *ee.AUX_FILES)}
 
     with open(out / "sample_scores.csv", encoding="utf-8", newline="") as f:
         rows = list(csv.DictReader(f))
@@ -99,14 +105,47 @@ def test_export(tmp_path):
         assert [int(r["item_row"]) for r in rows if int(r["user_row"]) == u] == left[:2]
 
 
+def test_generate_is_the_users_and_items_of_generate_all(tmp_path):
+    ours, run = trained(tmp_path)
+    meta = json.loads((run / "meta.json").read_text(encoding="utf-8"))
+    data = tr.load_data(ours.inputs(), "cpu")
+    from spike_model import SPiKE
+    model = SPiKE({**meta["config"], **data.counts, "device": "cpu"}, data)
+    model.load_state_dict(torch.load(run / "best.pth", map_location="cpu"))
+    model.eval()
+    with torch.no_grad():
+        users, items = model.generate()
+        all_users, entities = model.generate_all()
+    assert entities.shape[0] == N_ITEMS + N_ENTITIES
+    assert torch.equal(users, all_users) and torch.equal(items, entities[:N_ITEMS])
+
+
 def test_export_of_a_run_without_kg_on_the_recent_history(tmp_path):
     """The run's options build the same model (the check passes), and purchases.txt still lists every train
-    item, not only the recent ones it trained on."""
+    item, not only the recent ones it trained on. Without the KG the model has no aux nodes: no aux files."""
     _, run = trained(tmp_path, {**TOY, "kg": False, "history_days": 150})
     assert ee.main([str(run), "--device", "cpu"]) == 0
     m = json.loads((run / "export" / "manifest.json").read_text(encoding="utf-8"))
     assert m["check"]["maxAbsDiff"] <= ee.TOLERANCE
     assert (run / "export" / "purchases.txt").read_text(encoding="utf-8").splitlines()[0] == "0 1 2 3 4"
+    assert sorted(p.name for p in (run / "export").iterdir()) == sorted([*ee.FILES, "manifest.json"])
+    assert "auxs" not in m and "auxFromFiles" not in m["check"] and set(m["sha256"]) == set(ee.FILES)
+
+
+def test_aux_vectors_that_do_not_read_back_leave_nothing(tmp_path, monkeypatch, capsys):
+    _, run = trained(tmp_path)
+    write = ee.write_files
+
+    def write_then_change_aux(folder, *args):
+        write(folder, *args)
+        aux = np.fromfile(folder / "aux_emb.f32", dtype="<f4")
+        aux[0] += 1.0
+        aux.tofile(folder / "aux_emb.f32")
+
+    monkeypatch.setattr(ee, "write_files", write_then_change_aux)
+    assert ee.main([str(run), "--device", "cpu"]) == 3
+    assert "aux_emb.f32를 다시 읽은 벡터가 모델 출력과 다릅니다" in capsys.readouterr().out
+    assert not (run / "export").exists()
 
 
 def test_a_run_without_test_scores(tmp_path, capsys):
