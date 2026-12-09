@@ -54,6 +54,13 @@ def test_repo_e230_config_keeps_the_model_after_epoch_230():
     assert [e for e in range(cfg["epochs"]) if e % cfg["eval_step"] == 0] == [0, 230]
 
 
+def test_repo_ar007_config_differs_only_in_the_anchor_ratio():
+    """Step 7 (room v4b_mu3, 75,114 nodes): the alignment loss samples 7% of the nodes as anchors instead of 10%,
+    about as many as dining v3's 10% of 52,303 (5,257 vs 5,230), because 10% needs 10 GB of GPU memory. The loss is
+    a mean over the anchor pairs, so only its sampling noise changes."""
+    assert tr.load_config(ROOT / "configs" / "train" / "spike-ar007.json") == {**AUTHOR_BOOK, "anchor_ratio": 0.07}
+
+
 def test_repo_seed2021_config_differs_only_in_the_seed():
     """Step 7 (supplement v2): the same run with another training seed, to see how much one setting moves between
     runs (data split, profiles and text vectors stay the same)."""
