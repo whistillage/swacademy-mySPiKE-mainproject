@@ -352,6 +352,7 @@ python tools/vm_rolling_run.py run <실험> --train-config configs/train/vm-roll
 | 7_experiment/SPiKE_interior_반복_학습_실험_보고서 | Step 7 첫 실험: interior를 같은 설정으로 반복 학습했을 때 결과의 차이와, 이후 실험의 비교 기준 |
 | 7_experiment/SPiKE_interior_텍스트_제거_실험_보고서 | Step 7 두 번째 실험: interior에서 프로필 텍스트를 끄고 학습한 결과 (v2 seed 3개, v3 + Claude 프로필 1회)와, 텍스트가 성능을 올리지 못한 원인 분석, 지식 그래프 변경의 몫 |
 | 7_experiment/SPiKE_interior_dining_v3_학습_결과_보고서 | 구축팀 v3 데이터 + Claude API 프로필로 한 전체 실행의 기록 (v3 실험의 기준): v2와 달라진 것, 결과와 판단, 추천 특성, 서비스용 벡터 내보내기 |
+| 7_experiment/SPiKE_interior_dining_v4_학습_결과_보고서 | 구축팀 dining v4a(카테고리 정리) · v4b(카테고리 짝 관계) 실행의 기록: v3와 같은 test로 한 비교와 판단, 학습을 멈춘 지점과 점수 차이, 추천의 카테고리 구성, 옮긴 상품의 상품 이웃, Other Dining Accessories, API 한도로 멈췄다 이어서 만든 v4a 프로필의 확인 |
 | 7_experiment/SPiKE_interior_room_v1_학습_결과_보고서 | 구축팀의 두 번째 interior 데이터셋(방 꾸미기) 첫 전체 실행의 기록 (room 실험의 기준): dining과 다른 점, 결과와 인기순 비교, 추천 특성, 다음 실험 후보 |
 | 7_experiment/SPiKE_interior_room_v4_학습_결과_보고서 | 구축팀 room v4 데이터의 기록: 카테고리 짝 관계(v4b)와 전파 층 3의 효과, 같은 데이터 두 번 학습으로 잰 흔들림과 판단, 추천의 카테고리 구성과 상품 이웃, 구축팀에 보낸 벡터 |
 | 7_experiment/SPiKE_interior_room_v4b_mu3_학습_결과_보고서 | 구축팀 room v4b_mu3(사용자 최소 리뷰 3건, 상호작용 3.7배) 실행의 기록: 8 GB GPU에 맞춘 기준점 비율 0.07, 인기순 대비와 train 상품 수별 비교, v4b에도 있던 사용자의 비교, 추천의 카테고리 구성과 상품 이웃, 리뷰 3건 사용자의 프로필과 Haiku 사용량, 구축팀에 보낸 벡터 |
