@@ -1,7 +1,7 @@
 """Preprocess a domain dataset: raw/ -> prep/<version>/ (preprocessing design v1.11).
 
-    python preprocess.py data/<domain> --version v1 [--seed 2020] [--split 0.7 0.1 0.2 | --no-split]
-                         [--user-min 5] [--item-min 1]
+    python preprocess.py data/<domain> --version v1 [--seed 2020]
+                         [--split 0.7 0.1 0.2 | --no-split | --time-split] [--user-min 5] [--item-min 1]
 
 Flow (design chapter 3):
     [1] validate          validate_dataset.validate(); stop on ERROR
@@ -13,6 +13,8 @@ Flow (design chapter 3):
     [6] split             per user: test = max(1, R(0.2 n)), valid = max(1, R(0.1 n)), rest train.
                           --no-split: everything is train, valid / test stay empty (the evaluation comes from
                           elsewhere, e.g. the vehicle_market rolling design 3.4)
+                          --time-split: per user by timestamp, the newest pair to test, the one before to
+                          valid, the rest to train (leave-last-out, Step 7 wine)
     [7] assign IDs        0-based, by sorted original ID; items then aux share node_idx
     [8] write             prep/<version>/: 10 files (design chapter 8), via a temporary folder
 
@@ -36,13 +38,17 @@ import validate_dataset as vd
 
 # ---------------------------------------------------------------- config
 
+TIME_SPLIT = "time"    # Config.split of --time-split
+
+
 @dataclass(frozen=True)
 class Config:
     """Design chapter 9. Everything here is recorded in meta.json."""
     domain_dir: Path
     version: str
     seed: int = 2020
-    split: tuple | None = (0.7, 0.1, 0.2)  # train / valid / test; None: no split, everything is train
+    # train / valid / test ratios; None: no split, everything is train; TIME_SPLIT: by time (split_user_by_time)
+    split: tuple | str | None = (0.7, 0.1, 0.2)
     rounding: str = "half_up"             # fixed
     user_min_interactions: int = 5
     item_min_interactions: int = 1
@@ -60,7 +66,8 @@ class Config:
             if self.user_min_interactions < 1:
                 raise ValueError("user_min_interactions must be >= 1")
         else:
-            if len(self.split) != 3 or any(not 0 < x < 1 for x in self.split) or abs(sum(self.split) - 1) > 1e-9:
+            if self.split != TIME_SPLIT and (len(self.split) != 3 or any(not 0 < x < 1 for x in self.split)
+                                             or abs(sum(self.split) - 1) > 1e-9):
                 raise ValueError(f"split must be three ratios in (0, 1) summing to 1: {self.split}")
             if self.user_min_interactions < 3:
                 raise ValueError("user_min_interactions must be >= 3 (train / valid / test need one each)")
@@ -294,20 +301,48 @@ def split_user(user_id: str, items, seed: int, split) -> dict:
     return {"test": order[:test], "valid": order[test:test + valid], "train": order[test + valid:]}
 
 
+def pair_time(user_id: str, item_id: str, entry: dict) -> int:
+    """--time-split: a pair's time is the timestamp of its newest review (a merged pair has several).
+    Every review needs one."""
+    times = [r.get("timestamp") for r in entry["reviews"]]
+    if not times or any(isinstance(t, bool) or not isinstance(t, (int, float)) for t in times):
+        raise ValueError(f"시간 순서 분할(--time-split)에는 모든 리뷰에 timestamp가 있어야 합니다: "
+                         f"user {user_id}, item {item_id}")
+    return max(times)
+
+
+def split_user_by_time(user_id: str, times: dict, seed: int) -> dict:
+    """--time-split (leave-last-out): the user's items oldest first by pair time; the newest goes to test,
+    the one before it to valid, the rest (oldest first) to train. Equal times keep the order of the user's
+    own shuffle (the generator of split_user), so a tie never favours the IDs that sort first.
+    times: {item_id: pair time}."""
+    order = sorted(times)
+    random.Random(f"{seed}:{user_id}").shuffle(order)
+    order.sort(key=times.get)                       # stable: ties stay in the shuffled order
+    if len(order) < 3:
+        raise ValueError(f"time split leaves no train item for user {user_id} with {len(order)} items")
+    return {"test": order[-1:], "valid": order[-2:-1], "train": order[:-2]}
+
+
 def split_users(state: State, seed: int, split) -> dict:
-    """split None: no split, every item of every user is train (valid / test empty)."""
+    """split None: no split, every item of every user is train (valid / test empty).
+    split TIME_SPLIT: by time (split_user_by_time)."""
     per_user = {}
     for u, i in state.pairs:
         per_user.setdefault(u, []).append(i)
     if split is None:
         state.split = {u: {"test": [], "valid": [], "train": sorted(items)} for u, items in per_user.items()}
+    elif split == TIME_SPLIT:
+        state.split = {u: split_user_by_time(u, {i: pair_time(u, i, state.pairs[(u, i)]) for i in items}, seed)
+                       for u, items in per_user.items()}
     else:
         state.split = {u: split_user(u, items, seed, split) for u, items in per_user.items()}
     counts = {part: sum(len(s[part]) for s in state.split.values()) for part in ("train", "valid", "test")}
     state.stats["split_pairs"] = counts
     total = sum(counts.values()) or 1
-    print(("[6] 분할 안 함 (모두 train): " if split is None else "[6] 분할: ")
-          + ", ".join(f"{k} {v:,} ({v / total:.1%})" for k, v in counts.items()))
+    label = ("[6] 분할 안 함 (모두 train): " if split is None
+             else "[6] 분할 (시간 순서): " if split == TIME_SPLIT else "[6] 분할: ")
+    print(label + ", ".join(f"{k} {v:,} ({v / total:.1%})" for k, v in counts.items()))
     return counts
 
 
@@ -353,7 +388,8 @@ def build_meta(config: Config, state: State) -> dict:
         "node_ranges": {"item": [0, n_items - 1], "aux": [n_items, n_items + n_aux - 1]},
         "config": {
             "seed": config.seed,
-            "split": None if config.split is None else list(config.split),   # null: no split (--no-split)
+            # null: no split (--no-split); "time": --time-split; otherwise the three ratios
+            "split": config.split if config.split in (None, TIME_SPLIT) else list(config.split),
             "rounding": config.rounding,
             "user_min_interactions": config.user_min_interactions,
             "item_min_interactions": config.item_min_interactions,
@@ -449,11 +485,14 @@ def parse_args(argv=None) -> Config:
     split.add_argument("--split", type=float, nargs=3, default=(0.7, 0.1, 0.2), metavar=("TRAIN", "VALID", "TEST"))
     split.add_argument("--no-split", action="store_true",
                        help="put every interaction in train and leave valid / test empty")
+    split.add_argument("--time-split", action="store_true",
+                       help="per user by timestamp: the newest interaction to test, the one before to valid, "
+                            "the rest to train")
     p.add_argument("--user-min", type=int, default=5, help="minimum interactions per user (default 5)")
     p.add_argument("--item-min", type=int, default=1, help="minimum interactions per item (default 1)")
     a = p.parse_args(argv)
     return Config(domain_dir=a.domain_dir, version=a.version, seed=a.seed,
-                  split=None if a.no_split else tuple(a.split),
+                  split=None if a.no_split else TIME_SPLIT if a.time_split else tuple(a.split),
                   user_min_interactions=a.user_min, item_min_interactions=a.item_min)
 
 

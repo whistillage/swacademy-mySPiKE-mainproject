@@ -284,18 +284,18 @@ def test_ids_do_not_depend_on_input_order(tmp_path):
 
 # ---------------------------------------------------------------- [8] write
 
-def small_domain(tmp_path):
+def small_domain(tmp_path, rows=None):
     """3 users with >= 3 items each (run with user_min 3). I5 is used by nobody -> removed.
-    IDs are given out of sorted order on purpose."""
+    IDs are given out of sorted order on purpose. rows: other interactions (timed_rows)."""
     items = "item_id,name\nI3,Book Three\nI1,Book One\nI4,Book Four\nI2,Book Two\nI5,Unused\n"
     auxs = "aux_id,name,aux_type\nA2,Genre Two,genre\nA1,Author One,person\nA9,Only Unused,person\n"
     kg = ("head_type,head,relation,tail_type,tail\n"
           "item,I1,author,aux,A1\nitem,I2,author,aux,A1\nitem,I3,author,aux,A2\nitem,I4,author,aux,A2\n"
           "item,I5,author,aux,A9\nitem,I1,sequel,item,I2\nitem,I1,author,aux,A1\n")
-    rows = ([row("U2", i, f"u2 {i}") for i in ("I1", "I2", "I3")]
-            + [row("U1", i, f"u1 {i}") for i in ("I4", "I3", "I2", "I1")]
-            + [row("U3", i, f"u3 {i}") for i in ("I2", "I3", "I4")]
-            + [row("U1", "I1", "u1 I1 again")])
+    rows = rows or ([row("U2", i, f"u2 {i}") for i in ("I1", "I2", "I3")]
+                    + [row("U1", i, f"u1 {i}") for i in ("I4", "I3", "I2", "I1")]
+                    + [row("U3", i, f"u3 {i}") for i in ("I2", "I3", "I4")]
+                    + [row("U1", "I1", "u1 I1 again")])
     return make_domain(tmp_path, items__csv=items, auxs__csv=auxs, kg__csv=kg, interactions__jsonl=rows)
 
 
@@ -475,3 +475,73 @@ def test_no_split_leaves_the_rest_as_it_was(tmp_path):
     for name in ("user_list.csv", "item_list.csv", "aux_list.csv", "relation_list.csv", "kg.csv", "interactions.jsonl"):
         assert (tmp_path / "a" / "dom" / "prep" / "v1" / name).read_bytes() == \
                (tmp_path / "b" / "dom" / "prep" / "v1" / name).read_bytes()
+
+
+# ---------------------------------------------------------------- --time-split (Step 7 wine)
+
+def timed_rows(missing=False):
+    """small_domain's pairs with timestamps, rows not in time order.
+    U1: I1 first at 5, again at 40 (a pair's time is its newest review) -> I4 10 < I3 20 < I2 30 < I1 40.
+    U2: I3 100 < I1 200 < I2 300. U3: I2 = I3 = 7 (a tie) < I4 9."""
+    t = {("U1", "I1"): 5, ("U1", "I4"): 10, ("U1", "I3"): 20, ("U1", "I2"): 30,
+         ("U2", "I3"): 100, ("U2", "I1"): 200, ("U2", "I2"): 300, ("U3", "I2"): 7, ("U3", "I3"): 7, ("U3", "I4"): 9}
+    rows = [row(u, i, f"{u} {i}", timestamp=ts) for (u, i), ts in reversed(t.items())]
+    return rows + [row("U1", "I1", "U1 I1 again", timestamp=None if missing else 40)]
+
+
+def test_time_split_config_and_cli(tmp_path):
+    config(tmp_path, split=pp.TIME_SPLIT, user_min_interactions=3).check()
+    with pytest.raises(ValueError):
+        config(tmp_path, split=pp.TIME_SPLIT, user_min_interactions=2).check()   # train / valid / test need one each
+    assert pp.parse_args(["data/x", "--version", "v1", "--time-split"]).split == pp.TIME_SPLIT
+    for other in (["--no-split"], ["--split", "0.8", "0.1", "0.1"]):
+        with pytest.raises(SystemExit):
+            pp.parse_args(["data/x", "--version", "v1", "--time-split"] + other)
+
+
+def test_time_split_sends_the_newest_to_test(tmp_path):
+    domain = small_domain(tmp_path, timed_rows())
+    state = pp.preprocess(config(domain, split=pp.TIME_SPLIT, user_min_interactions=3))
+    assert state.split["U1"] == {"test": ["I1"], "valid": ["I2"], "train": ["I4", "I3"]}   # I1 by its newest review
+    assert state.split["U2"] == {"test": ["I2"], "valid": ["I1"], "train": ["I3"]}
+    assert state.split["U3"]["test"] == ["I4"] and sorted(state.split["U3"]["valid"] + state.split["U3"]["train"]) == ["I2", "I3"]
+    out = domain / "prep" / "v1"
+    assert (out / "test.txt").read_text(encoding="utf-8").splitlines() == ["0 0", "1 1", "2 3"]
+    meta = json.loads((out / "meta.json").read_text(encoding="utf-8"))
+    assert meta["config"]["split"] == "time"
+    assert meta["stats"]["split_pairs"] == {"train": 4, "valid": 3, "test": 3}
+
+
+def test_time_split_ties_follow_the_users_own_shuffle():
+    items = [f"I{k}" for k in range(5)]
+    a = pp.split_user_by_time("U1", {i: 0 for i in items}, 2020)
+    assert pp.split_user_by_time("U1", {i: 0 for i in reversed(items)}, 2020) == a      # input order does not matter
+    assert sorted(a["train"] + a["valid"] + a["test"]) == items
+    tests = {pp.split_user_by_time(f"U{k}", {i: 0 for i in items}, 2020)["test"][0] for k in range(30)}
+    assert len(tests) > 1                                     # a tie does not always go to the same ID
+    timed = pp.split_user_by_time("U1", {"I0": 3, "I1": 1, "I2": 2, "I3": 0}, 2020)
+    assert timed == {"test": ["I0"], "valid": ["I2"], "train": ["I3", "I1"]}            # train oldest first
+
+
+def test_time_split_needs_every_timestamp(tmp_path, capsys):
+    domain = small_domain(tmp_path, timed_rows(missing=True))
+    assert pp.main([str(domain), "--version", "v1", "--time-split", "--user-min", "3"]) == 2
+    out = capsys.readouterr().out
+    assert "timestamp" in out and "user U1, item I1" in out
+    assert not (domain / "prep").exists()                     # stopped before anything was written
+
+
+def test_time_split_leaves_the_rest_as_it_was(tmp_path):
+    """Only [6] differs from the ratio split: the same lists, KG and interactions."""
+    a = pp.preprocess(config(small_domain(tmp_path / "a", timed_rows()), user_min_interactions=3))
+    b = pp.preprocess(config(small_domain(tmp_path / "b", timed_rows()), split=pp.TIME_SPLIT, user_min_interactions=3))
+    assert (a.ids, a.kg, a.pairs, a.items, a.auxs) == (b.ids, b.kg, b.pairs, b.items, b.auxs)
+    for name in ("user_list.csv", "item_list.csv", "aux_list.csv", "relation_list.csv", "kg.csv", "interactions.jsonl"):
+        assert (tmp_path / "a" / "dom" / "prep" / "v1" / name).read_bytes() == \
+               (tmp_path / "b" / "dom" / "prep" / "v1" / name).read_bytes()
+
+
+def test_real_wine_time_split():
+    state = pp.preprocess(config(domain_or_skip("wine_v1"), split=pp.TIME_SPLIT, user_min_interactions=3), write=False)
+    assert (len(state.ids.user), state.ids.n_items, len(state.ids.aux)) == (9_821, 943, 512)
+    assert state.stats["split_pairs"] == {"train": 67_019, "valid": 9_821, "test": 9_821}
