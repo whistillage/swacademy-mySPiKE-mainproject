@@ -1,0 +1,21 @@
+{
+  "backend": "claude",
+  "seed": 2020,
+  "item_review_cap": 5,
+  "aux_item_cap": 5,
+  "user_item_cap": 5,
+  "user_review_mode": "all",
+  "selection": "recent",
+  "user_window_days": 0,
+  "item_kg_sentences": true,
+  "user_context": false,
+  "model": "claude-haiku-5-5",
+  "api_key_env": "ANTHROPIC_API_KEY",
+  "workspace_env": "ANTHROPIC_WORKSPACE_ID",
+  "thinking": "disabled",
+  "effort": "low",
+  "max_tokens": 1024,
+  "concurrency": 64,
+  "transient_retries": 8,
+  "content_retries": 2
+}

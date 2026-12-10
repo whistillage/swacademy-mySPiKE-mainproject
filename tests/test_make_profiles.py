@@ -184,7 +184,8 @@ def test_repo_domain_files_declare_their_language():
     assert all(mp.input_language(mp.load_prompts(d)) == "en"
                for d in ("book", "interior_dining_v3", "interior_dining_v3_holdout200", "interior_dining_v4a",
                          "interior_dining_v4b", "interior_room_v1", "interior_room_v4a", "interior_room_v4b",
-                         "interior_room_v4b_mu3", "supplement_v1", "supplement_v2", "poetry_v1", "poetry_v2"))
+                         "interior_room_v4b_mu3", "supplement_v1", "supplement_v2", "poetry_v1", "poetry_v2",
+                         "wine_v1"))
 
 
 @pytest.mark.parametrize("data, message", [
@@ -1350,6 +1351,13 @@ def test_repo_vm_configs_load():
     assert mp.load_settings(ROOT / "configs" / "profile" / "vm-norev.json") == \
         replace(recent, item_review_cap=0, user_review_mode="none")
     assert mp.load_settings(ROOT / "configs" / "profile" / "vm-nokg.json") == replace(recent, item_kg_sentences=False)
+
+
+def test_repo_recent_config_loads():
+    """Step 7 wine: the Claude Haiku config with only the newest-first selection changed."""
+    base = mp.load_settings(ROOT / "configs" / "profile" / "claude-haiku-5-5.json")
+    assert mp.load_settings(ROOT / "configs" / "profile" / "claude-haiku-5-5-recent.json") == \
+        replace(base, selection="recent")
 
 
 def test_load_prep_keeps_review_times(timed_prep, toy_prep):
