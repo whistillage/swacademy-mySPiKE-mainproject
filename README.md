@@ -363,5 +363,6 @@ python tools/vm_rolling_run.py run <실험> --train-config configs/train/vm-roll
 | 7_experiment/SPiKE_poetry_v2_학습_결과_보고서 | 시집 추천 도메인 poetry(Goodreads) 첫 전체 실행의 기록 (poetry 실험의 기준): v1에서 멈춘 이유와 v2, 결과와 인기순·학습 없는 규칙 비교, 리뷰 없는 책의 "정보가 없다" 프로필, 비슷한 책 연결, 추천 특성 |
 | 7_experiment/SPiKE_vehicle_market_시간순서_평가_설계서 | vehicle_market(시장별로 다음 분기에 수입이 늘 차종×원산지 맞히기)를 시간 순서로 평가하는 설계 (Step 7): 시간으로 자르기와 두 번 학습, 검증 지표와 고른 이유, 누수 점검, 자료 폴더, 제거 실험, 콜드 스타트, 채점, 2026Q4 운영 추천, 구현 스텝과 커밋 |
 | 7_experiment/SPiKE_vehicle_market_시간순서_평가_결과_보고서 | vehicle_market 시간 순서 평가의 결과 (Step 7): 학습 설정 시험과 이력 기간, 기준선·구축팀 LightGBM 비교와 추세 목표를 넘지 못한 이유, 분기별, 현대·기아 후보, 콜드 스타트 두 방법, 제거 실험과 (가), 누수 점검, 2026Q4 운영 추천의 한계, 정한 것과 다음 실험 후보 |
+| 7_experiment/SPiKE_wine_v1_학습_결과_보고서 | 개인 맞춤 와인 추천 도메인 wine 첫 전체 실행의 기록 (wine 실험의 기준): 받은 형식의 변환, 시간 순서 분할(`--time-split`)과 숫자 누수, 정한 것(배경지식 채우기를 뺀 도메인 파일, 최근 순 프로필), seed 2개의 결과와 인기순 비교, 사용자 그룹별 · WineEnthusiast 매칭 단계별 분석, 인기 쏠림, 설명서 요청 중 하지 않은 것과 다음 실험 후보 |
 | SPiKE_데이터_디렉토리_규약 | data/ 폴더 구조 |
 | SPiKE_개선_사항 | 추후 과제, 알려진 한계, 구축팀 데이터 개선 요청 (계속 갱신) |
