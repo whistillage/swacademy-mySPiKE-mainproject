@@ -6,7 +6,7 @@
 The photo folder (made by the data team):
 
     train_ids.txt, eval_ids.txt          item ids, one per line
-    excluded_from_training_ids.txt       items that must not be among the train items
+    excluded_from_training_ids.txt       optional: items that must not be among the train items
     train/photo_run<k>.jsonl             one {"item_id": ..., "text": ...} per line, in train_ids.txt order, k = 1, 2, ...
     eval/photo_run<k>.jsonl              the same for eval_ids.txt, with the same k as train/
 
@@ -24,11 +24,14 @@ Writes <run>/export_photo/:
 
     eval_photo_run<k>.f32   float32, little-endian, row-major [eval items, dim], no header; row n = line n of eval_ids.txt
     eval_ids.txt            the eval items, the photo folder's eval_ids.txt
+    eval_photo_avg<n>.f32   only with n >= 2 runs: the mean of the n eval_photo_run<k>.f32, row by row (the same as
+                            projecting the mean of the n encoder vectors, as the projector is linear)
+    eval_photo_avg<n>_ids.txt  its item ids: the same lines as eval_ids.txt
     photo_proj.npz          w [dim, encoder dim], b [dim], alpha, and the encoder settings (encoder, a JSON string)
     manifest.json           the format, the run, the photo files' hashes, the cross-validation, the check, file hashes
 
-The check: the written vectors computed again from photo_proj.npz and the encoder vectors. Only when it passes
-does the folder appear. The run's export/ (tools/export_embeddings.py) must be there and unchanged.
+The check: the written vectors (the average too) computed again from photo_proj.npz and the encoder vectors. Only
+when it passes does the folder appear. The run's export/ (tools/export_embeddings.py) must be there and unchanged.
 
 Exit codes: 0 done, 2 usage error (not a finished run, no export/, export_photo/ already there, a bad photo folder,
 encoder not available, no GPU), 3 tracking error (the inputs changed since training, export/ changed, the best
@@ -63,7 +66,13 @@ RUN_FILE = re.compile(r"photo_run(\d+)\.jsonl")
 OUT = "export_photo"
 WEIGHTS = "photo_proj.npz"
 IDS = "eval_ids.txt"
-PHOTO_LISTS = ("train_ids.txt", "eval_ids.txt", "excluded_from_training_ids.txt")
+PHOTO_LISTS = ("train_ids.txt", "eval_ids.txt")
+EXCLUDED = "excluded_from_training_ids.txt"          # optional in the photo folder
+
+
+def average_name(runs: list):
+    """The name of the runs' average ("photo_avg<n>", written as eval_photo_avg<n>.f32), None with a single run."""
+    return f"photo_avg{len(runs)}" if len(runs) >= 2 else None
 
 
 @dataclass(frozen=True)
@@ -73,7 +82,7 @@ class Photo:
     runs: list              # ["photo_run1", ...], by number
     train_ids: list
     eval_ids: list
-    excluded: list
+    excluded: list          # [] when the folder has no excluded_from_training_ids.txt
     train_texts: dict       # run name -> [text, ...] (train_ids order)
     eval_texts: dict        # run name -> [text, ...] (eval_ids order)
     hashes: dict            # every file read, relative path -> sha256
@@ -114,15 +123,20 @@ def read_texts(file: Path, ids: list) -> list:
 
 
 def read_photo(folder: Path, known_items: set) -> Photo:
-    """Read the photo folder and check it: the same runs in train/ and eval/, no train item in eval or excluded,
-    and every train item among the run's items (it needs a vector to fit to)."""
+    """Read the photo folder and check it: the same runs in train/ and eval/, no train item in eval or excluded (if
+    the folder has that list), and every train item among the run's items (it needs a vector to fit to)."""
     if not folder.is_dir():
         raise ee.UsageError(f"사진 글 폴더가 없습니다: {folder}")
-    train_ids, eval_ids, excluded = (read_ids(folder / name) for name in PHOTO_LISTS)
+    train_ids, eval_ids = (read_ids(folder / name) for name in PHOTO_LISTS)
+    lists = [folder / name for name in PHOTO_LISTS]
+    excluded = []
+    if (folder / EXCLUDED).exists():
+        excluded = read_ids(folder / EXCLUDED)
+        lists.append(folder / EXCLUDED)
     train_files, eval_files = run_files(folder / "train"), run_files(folder / "eval")
     if not train_files or list(train_files) != list(eval_files):
         raise ee.UsageError(f"train/과 eval/의 photo_run 파일이 같지 않거나 없습니다: {list(train_files)} / {list(eval_files)}")
-    for name, other in (("eval_ids.txt", eval_ids), ("excluded_from_training_ids.txt", excluded)):
+    for name, other in (("eval_ids.txt", eval_ids), (EXCLUDED, excluded)):
         both = sorted(set(train_ids) & set(other))
         if both:
             raise ee.UsageError(f"train_ids.txt와 {name}에 함께 있는 상품이 {len(both)}개 있습니다: {both[:5]}")
@@ -131,7 +145,7 @@ def read_photo(folder: Path, known_items: set) -> Photo:
         raise ee.UsageError(f"학습 모델에 없는 train 상품이 {len(unknown)}개 있습니다 (맞출 벡터가 없음): {unknown[:5]}")
     if len(train_ids) < FOLDS:
         raise ee.UsageError(f"train 상품이 {FOLDS}개보다 적습니다 ({len(train_ids)}개): 교차 검증을 할 수 없습니다")
-    files = [folder / n for n in PHOTO_LISTS] + list(train_files.values()) + list(eval_files.values())
+    files = lists + list(train_files.values()) + list(eval_files.values())
     return Photo(folder, list(train_files), train_ids, eval_ids, excluded,
                  {r: read_texts(p, train_ids) for r, p in train_files.items()},
                  {r: read_texts(p, eval_ids) for r, p in eval_files.items()},
@@ -294,21 +308,29 @@ def write_files(folder: Path, photo: Photo, projected: dict, w, b, alpha: float,
     folder.mkdir()
     for name, vectors in projected.items():
         np.ascontiguousarray(vectors, dtype="<f4").tofile(folder / f"eval_{name}.f32")
-    (folder / IDS).write_text("".join(i + "\n" for i in photo.eval_ids), encoding="utf-8", newline="\n")
-    encoder = {k: getattr(settings, k) for k in me.CONFIG_KEYS if k not in ("batch_size", "source")}
+    ids = "".join(i + "\n" for i in photo.eval_ids)
+    (folder / IDS).write_text(ids, encoding="utf-8", newline="\n")
+    avg = average_name(photo.runs)
+    if avg:
+        (folder / f"eval_{avg}_ids.txt").write_text(ids, encoding="utf-8", newline="\n")
+    encoder ={k: getattr(settings, k) for k in me.CONFIG_KEYS if k not in ("batch_size", "source")}
     np.savez(folder / WEIGHTS, w=w.astype(np.float32), b=b.astype(np.float32), alpha=np.array(alpha),
              encoder=np.array(json.dumps(encoder, ensure_ascii=False)))
 
 
 def check(folder: Path, photo: Photo, eval_x: dict, log) -> dict:
-    """The written vectors against the weights file on the encoder vectors."""
+    """The written vectors (the runs' average too) against the weights file on the encoder vectors."""
     import numpy as np
     with np.load(folder / WEIGHTS) as z:
         w, b = z["w"], z["b"]
+    expected = {name: project(x, w, b) for name, x in eval_x.items()}
+    avg = average_name(photo.runs)
+    if avg:
+        expected[avg] = np.mean([expected[r] for r in photo.runs], axis=0)
     diff = 0.0
-    for name, x in eval_x.items():
+    for name, vectors in expected.items():
         written = ee.read_vectors(folder / f"eval_{name}.f32", len(photo.eval_ids))
-        diff = max(diff, float(np.abs(written - project(x, w, b)).max()))
+        diff = max(diff, float(np.abs(written - vectors).max()))
     log(f"확인: 가중치 파일로 다시 계산한 벡터와의 차이 최대 {diff:.2e}")
     if diff > TOLERANCE:
         raise mp.TrackingError(f"가중치 파일로 계산한 벡터가 내보낸 벡터와 다릅니다 (최대 차이 {diff:.2e})")
@@ -320,6 +342,11 @@ def manifest(run: Path, meta: dict, photo: Photo, w, cv: dict, settings: me.Sett
     git = mp.git_info()
     dim, dim_in = w.shape
     files = {name: f"eval_{name}.f32" for name in photo.runs}
+    avg = average_name(photo.runs)
+    average = None if avg is None else {
+        "file": f"eval_{avg}.f32", "ids": f"eval_{avg}_ids.txt", "of": photo.runs,
+        "note": ("runs 벡터 파일들의 행별 평균. 투영이 선형이라 회분별 글 벡터를 평균 내어 투영한 것과 같다."
+                 " ids 파일은 eval_ids.txt와 줄이 같다")}
     return {
         "modelVersion": run.name,
         "dataset": meta["domain"],
@@ -337,7 +364,7 @@ def manifest(run: Path, meta: dict, photo: Photo, w, cv: dict, settings: me.Sett
                       " 짧다 (crossValidation.heldOut.normRatio). 그래서 실제 상품 벡터와 한 줄로 섞어 내적으로 순위를"
                       " 매기면 투영한 상품이 불리하다"),
         "dtype": "float32", "byteOrder": "little", "layout": "row-major", "dim": dim,
-        "eval": {"ids": IDS, "rows": len(photo.eval_ids), "runs": files,
+        "eval": {"ids": IDS, "rows": len(photo.eval_ids), "runs": files, "average": average,
                  "idsNote": "ids 파일의 n번째 줄이 각 벡터 파일 n번째 행의 item_id다 (사진 글 폴더의 eval_ids.txt와 같음)",
                  "inModel": sum(i in known_items for i in photo.eval_ids)},
         "projection": {"weights": WEIGHTS, "formula": "v = w · x + b  (x = 인코더 벡터, 정규화하지 않음)",
@@ -385,8 +412,11 @@ def export(run: Path, photo_dir: Path, device: str, log=print) -> Path:
     # eval: encoded and projected with the fitted w, b only
     eval_x = {r: encode_texts(settings, photo.eval_texts[r], device, log) for r in photo.runs}
     projected = {r: project(x_r, w, b) for r, x_r in eval_x.items()}
+    avg = average_name(photo.runs)
+    if avg:
+        projected[avg] = np.mean([projected[r] for r in photo.runs], axis=0)
 
-    names = [f"eval_{r}.f32" for r in photo.runs] + [IDS, WEIGHTS]
+    names = [f"eval_{name}.f32" for name in projected] + [IDS, WEIGHTS] + ([f"eval_{avg}_ids.txt"] if avg else [])
     shutil.rmtree(tmp, ignore_errors=True)
     try:
         write_files(tmp, photo, projected, w, b, cv["best"]["alpha"], settings)

@@ -98,7 +98,10 @@ def test_retrieval_ranks():
 # ---------------------------------------------------------------- the photo folder
 
 def photo_folder(root: Path, train: list, eval_: list, excluded=(), runs=RUNS, text=lambda i, r: f"photo {i} {r}") -> Path:
+    """excluded=None: no excluded_from_training_ids.txt."""
     for name, ids in (("train_ids.txt", train), ("eval_ids.txt", eval_), ("excluded_from_training_ids.txt", excluded)):
+        if ids is None:
+            continue
         (root / name).parent.mkdir(parents=True, exist_ok=True)
         (root / name).write_text("".join(i + "\n" for i in ids), encoding="utf-8")
     for part, ids in (("train", train), ("eval", eval_)):
@@ -120,6 +123,19 @@ def test_read_photo(tmp_path):
     assert photo.eval_ids == ["G", "Z"] and photo.excluded == ["Y"]               # eval items need no vector
     assert sorted(photo.hashes) == sorted(["train_ids.txt", "eval_ids.txt", "excluded_from_training_ids.txt",
                                            *(f"{p}/photo_run{k}.jsonl" for p in ("train", "eval") for k in (1, 2, 10))])
+
+
+def test_the_excluded_list_is_optional(tmp_path):
+    folder = photo_folder(tmp_path / "p", TRAIN, ["G"], None)
+    photo = fp.read_photo(folder, set(TRAIN))
+    assert photo.excluded == [] and "excluded_from_training_ids.txt" not in photo.hashes
+    assert len(photo.hashes) == 2 + 2 * len(RUNS)
+
+
+def test_average_name():
+    assert fp.average_name(["photo_run1", "photo_run2", "photo_run3"]) == "photo_avg3"
+    assert fp.average_name(["photo_run1", "photo_run2"]) == "photo_avg2"
+    assert fp.average_name(["photo_run1"]) is None                                  # one run: nothing to average
 
 
 @pytest.mark.parametrize("change, message", [
@@ -188,7 +204,7 @@ def test_export(toy):
     run, folder, fake, calls = toy
     assert fp.main([str(run), "--photo", str(folder), "--device", "cpu"]) == 0
     out = run / fp.OUT
-    names = [f"eval_{r}.f32" for r in RUNS] + [fp.IDS, fp.WEIGHTS]
+    names = [f"eval_{r}.f32" for r in RUNS] + ["eval_photo_avg3.f32", fp.IDS, fp.WEIGHTS, "eval_photo_avg3_ids.txt"]
     assert sorted(p.name for p in out.iterdir()) == sorted([*names, "manifest.json"])
 
     # the train texts were encoded first, in one call; then each eval run
@@ -197,16 +213,24 @@ def test_export(toy):
 
     with np.load(out / fp.WEIGHTS) as z:
         w, b, alpha, encoder = z["w"], z["b"], float(z["alpha"]), json.loads(str(z["encoder"]))
+    runs = []
     for r, texts in zip(RUNS, calls[1:4]):
         written = np.fromfile(out / f"eval_{r}.f32", dtype="<f4").reshape(3, -1)
         x = fake(None, texts, "cpu", None).astype(np.float64)
         assert np.allclose(written, x @ w.T.astype(np.float64) + b, atol=1e-5)
+        runs.append(written.astype(np.float64))
+    avg = np.fromfile(out / "eval_photo_avg3.f32", dtype="<f4").reshape(3, -1)
+    assert np.allclose(avg, np.mean(runs, axis=0), atol=1e-6)                       # the runs' mean, row by row
+    assert not np.allclose(avg, runs[0], atol=1e-4)                                 # the runs differ (fake offsets)
     assert (out / fp.IDS).read_text(encoding="utf-8").splitlines() == (folder / "eval_ids.txt").read_text().splitlines()
+    assert (out / "eval_photo_avg3_ids.txt").read_bytes() == (out / fp.IDS).read_bytes()
     assert encoder["model"] == "toy/encoder" and "batch_size" not in encoder
 
     m = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
     assert (m["modelVersion"], m["dim"], m["normalized"], m["score"]) == (run.name, w.shape[0], False, "dot")
     assert m["eval"]["rows"] == 3 and m["eval"]["inModel"] == 2 and m["eval"]["runs"] == {r: f"eval_{r}.f32" for r in RUNS}
+    average = m["eval"]["average"]
+    assert (average["file"], average["ids"], average["of"]) == ("eval_photo_avg3.f32", "eval_photo_avg3_ids.txt", list(RUNS))
     assert (m["fit"]["trainItems"], m["fit"]["trainPairs"], m["fit"]["excludedItems"]) == (6, 18, 2)
     assert m["fit"]["targetSha256"] == mp.file_hash(run / "export" / "item_emb.f32")
     assert m["projection"]["alpha"] == pytest.approx(alpha) == pytest.approx(m["crossValidation"]["best"]["alpha"])
@@ -217,6 +241,25 @@ def test_export(toy):
     assert m["photo"]["sha256"]["eval/photo_run2.jsonl"] == mp.file_hash(folder / "eval" / "photo_run2.jsonl")
 
     assert fp.main([str(run), "--photo", str(folder), "--device", "cpu"]) == 2          # only once
+
+
+def test_export_with_one_run_and_no_excluded_list(toy):
+    """The smallest photo folder: no average file (one run), and no excluded items."""
+    run, folder, _, _ = toy
+    (folder / "excluded_from_training_ids.txt").unlink()
+    for part in ("train", "eval"):
+        for r in RUNS[1:]:
+            (folder / part / f"{r}.jsonl").unlink()
+    assert fp.main([str(run), "--photo", str(folder), "--device", "cpu"]) == 0
+    out = run / fp.OUT
+    names = ["eval_photo_run1.f32", fp.IDS, fp.WEIGHTS]
+    assert sorted(p.name for p in out.iterdir()) == sorted([*names, "manifest.json"])
+    m = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    assert m["eval"]["average"] is None and m["eval"]["runs"] == {"photo_run1": "eval_photo_run1.f32"}
+    assert (m["fit"]["trainItems"], m["fit"]["trainPairs"], m["fit"]["excludedItems"]) == (6, 6, 0)
+    assert sorted(m["photo"]["sha256"]) == ["eval/photo_run1.jsonl", "eval_ids.txt", "train/photo_run1.jsonl",
+                                            "train_ids.txt"]
+    assert m["sha256"] == {n: mp.file_hash(out / n) for n in names}
 
 
 def test_eval_texts_do_not_change_the_projector(toy):

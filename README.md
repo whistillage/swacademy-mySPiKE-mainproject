@@ -295,12 +295,13 @@ python tools/project_text.py <export_text>/text_proj_item.npz profiles.jsonl out
 
 # 사진 글 투영기: train 사진 글 -> 학습된 상품 벡터(export/item_emb.f32)로 맞추고, eval 사진 글을 투영 (export/가 먼저 있어야 한다)
 python tools/fit_photo_projector.py data/<domain>/train/<YYYYMMDD-HHMMSS>_spike --photo data/<domain>/photo/<ver>
-#   사진 글 폴더: train_ids.txt, eval_ids.txt, excluded_from_training_ids.txt, train/photo_run<k>.jsonl, eval/photo_run<k>.jsonl
+#   사진 글 폴더: train_ids.txt, eval_ids.txt, excluded_from_training_ids.txt(없어도 됨), train/photo_run<k>.jsonl, eval/photo_run<k>.jsonl
 #     ({"item_id", "text"} 한 줄에 하나, ids 파일 순서). train 상품은 eval, excluded와 겹치면 안 되고 학습 모델에 있어야 한다
 #   글 벡터 = 학습 임베딩과 같은 인코더 설정. 투영기 = v = W·x + b, ridge 회귀 (글 하나와 그 상품의 학습 벡터가 한 쌍)
 #   alpha는 train 상품을 5묶음으로 나눈 교차 검증으로 고른다 (한 상품의 글은 한 묶음). eval 글은 맞춘 뒤 투영만 한다
 #   출력: <학습 폴더>/export_photo/
 #     eval_photo_run<k>.f32: float32 little-endian, 행 우선 [eval 상품 수, 64]. eval_ids.txt: n번째 줄 = n번째 행의 item_id
+#     eval_photo_avg<n>.f32 + eval_photo_avg<n>_ids.txt (회분이 n ≥ 2개일 때): 회분별 벡터의 행별 평균, ids는 eval_ids.txt와 같음
 #     photo_proj.npz: w, b, alpha + 인코더 설정. manifest.json: 교차 검증 표와 점수, 입력 해시, 확인 결과, 파일 해시
 #   학습 벡터와 같은 공간 (user_emb와 내적, item_emb와 코사인). ridge가 길이를 줄이므로 실제 상품과 섞어 내적 순위를 내면 불리하다
 #   종료 코드: 0 성공 / 2 사용 오류 (export/ 없음, 이미 있음, 사진 글 폴더 오류, 인코더 없음) / 3 추적 오류 (export/ 바뀜, alpha가 격자 끝)
