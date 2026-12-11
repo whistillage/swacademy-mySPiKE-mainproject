@@ -360,6 +360,7 @@ python tools/vm_rolling_run.py run <실험> --train-config configs/train/vm-roll
 | 7_experiment/SPiKE_supply_v2_학습_결과_보고서 | supply v2(수출 경로, 분기 사용자 추가) 첫 전체 실행의 기록: 학습 없는 규칙과의 비교, 점수가 높은 이유(분기 사용자), 기업 사용자의 품목 안 순위, 데이터 품질, 구축팀 요청 |
 | 7_experiment/SPiKE_supplement_v1_학습_결과_보고서 | 영양제 추천 도메인 supplement 첫 전체 실행의 기록 (supplement 실험의 기준): 정한 것(사용자 10건·상품 5건 기준, 구축팀 도메인 파일), 결과와 인기순 비교, 상담 권유 문장, 추천 특성, 전체 데이터에 필요한 GPU |
 | 7_experiment/SPiKE_supplement_v2_학습_결과_보고서 | supplement v2(구축팀 KG 정리, 도메인 파일 v2) 실행의 기록 (supplement v2 실험의 기준): 정한 것(관계 14개 모두 학습), v1과 같은 분할로 짝지은 비교와 seed 반복으로 본 흔들림, 이미 산 브랜드·새 브랜드와 인기 구간별 적중, 상담 권유 문장과 단어 제한, 구축팀에 보낸 벡터(aux·인코더 벡터 포함) |
+| 7_experiment/SPiKE_supplement_텍스트_제거_실험_보고서 | supplement v2에서 텍스트 학습을 끈 실험(구축팀 요청 7)의 기록: seed 2개씩 켬 · 끔 비교와 판단, 학습 곡선, 추천의 다양성 · 인기 쏠림, 이미 산 브랜드 · 새 브랜드 적중, 상품 텍스트가 담은 정보, 구축팀에 줄 답과 다음 실험 후보 |
 | 7_experiment/SPiKE_poetry_v2_학습_결과_보고서 | 시집 추천 도메인 poetry(Goodreads) 첫 전체 실행의 기록 (poetry 실험의 기준): v1에서 멈춘 이유와 v2, 결과와 인기순·학습 없는 규칙 비교, 리뷰 없는 책의 "정보가 없다" 프로필, 비슷한 책 연결, 추천 특성 |
 | 7_experiment/SPiKE_vehicle_market_시간순서_평가_설계서 | vehicle_market(시장별로 다음 분기에 수입이 늘 차종×원산지 맞히기)를 시간 순서로 평가하는 설계 (Step 7): 시간으로 자르기와 두 번 학습, 검증 지표와 고른 이유, 누수 점검, 자료 폴더, 제거 실험, 콜드 스타트, 채점, 2026Q4 운영 추천, 구현 스텝과 커밋 |
 | 7_experiment/SPiKE_vehicle_market_시간순서_평가_결과_보고서 | vehicle_market 시간 순서 평가의 결과 (Step 7): 학습 설정 시험과 이력 기간, 기준선·구축팀 LightGBM 비교와 추세 목표를 넘지 못한 이유, 분기별, 현대·기아 후보, 콜드 스타트 두 방법, 제거 실험과 (가), 누수 점검, 2026Q4 운영 추천의 한계, 정한 것과 다음 실험 후보 |
