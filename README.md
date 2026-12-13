@@ -39,6 +39,7 @@ mySPiKE/
         └── train/<YYYYMMDD-HHMMSS>_<config>/   one folder per training run (Step 5)
             ├── meta.json, train.log, best.pth, tensorboard/
             ├── export/     final user / item / aux vectors + the serving bundle files (tools/export_embeddings.py)
+            ├── explain/    the parts of the final vectors, for score reasons (tools/export_explain.py)
             ├── export_text/  projected item text vectors, projection, profile prompt (tools/export_text_vectors.py)
             ├── export_text_user/  the same for users (tools/export_text_vectors.py --entity user)
             ├── export_text_aux/  the same for aux nodes (tools/export_text_vectors.py --entity aux)
@@ -54,8 +55,8 @@ Python 3.10 이상. 패키지 파일은 두 개다: `requirements.txt`(가벼운
 | `validate_dataset.py`, `preprocess.py`, `make_profiles.py`의 원시 프로필 단계(`item_raw`, `aux_raw`, `user_raw`), `tools/convert_book.py`, `tools/make_noisy_book.py`, `tools/holdout_items.py` | 없음 (표준 라이브러리만) |
 | `make_profiles.py`의 LLM 단계(`item_llm`, `aux_llm`, `user_llm`) | `openai` (`requirements.txt`) + llama.cpp 서버 (아래 「LLM 서버」), 또는 Claude 설정이면 `anthropic` + API 키 (아래 「Claude API」) |
 | `make_embeddings.py`, `tools/check_author_embeddings.py` | `torch`, `transformers`, `numpy` (`requirements-gpu.txt`) |
-| `train.py`, `tools/export_embeddings.py` | `torch`, `torch_geometric`, `torch_scatter`, `scipy`, `numpy`, `tensorboard` (`requirements-gpu.txt`) |
-| `tools/export_text_vectors.py`, `tools/fit_photo_projector.py` | 위 줄 + `transformers` (`requirements-gpu.txt`) |
+| `train.py`, `tools/export_embeddings.py`, `tools/export_explain.py`, `tools/explain_measure.py` (`--cases 0`) | `torch`, `torch_geometric`, `torch_scatter`, `scipy`, `numpy`, `tensorboard` (`requirements-gpu.txt`) |
+| `tools/export_text_vectors.py`, `tools/fit_photo_projector.py`, `tools/explain_measure.py` (문장 빼기) | 위 줄 + `transformers` (`requirements-gpu.txt`) |
 | `tools/project_text.py` (저장소 없이 혼자 돈다) | `torch`, `transformers`, `numpy` |
 | `run_pipeline.py` | 위 모두 (`requirements.txt` + `requirements-gpu.txt`). 시작 전에 8개 패키지를 한 번에 확인한다 |
 | `try_prompts.py` | `openai` + llama.cpp 서버, 또는 `anthropic` + API 키 |
@@ -266,6 +267,23 @@ python tools/export_embeddings.py data/<domain>/train/<YYYYMMDD-HHMMSS>_spike
 #     manifest.json: 형식(formatVersion 2), 학습 출처, 확인 결과, 파일 해시
 #   내보낸 파일로 test 점수를 다시 계산해 meta.json과 맞고, 다시 읽은 aux 벡터가 모델 출력과 같을 때만 export/가 생긴다
 #   종료 코드: 0 성공 / 2 사용 오류 (끝나지 않은 학습, export/가 이미 있음) / 3 추적 오류 (학습 후 입력이 바뀜, 점수 불일치)
+
+# 추천 이유용 부분 값 내보내기 (export/가 있는 학습 하나에서. 「SPiKE 추천 이유 설명 설계서」 4.1절)
+python tools/export_explain.py data/<domain>/train/<YYYYMMDD-HHMMSS>_spike
+#   최종 벡터를 부분의 일차 결합으로 나눌 값: 점수 = Σ (사용자 쪽 부분 × 상품 쪽 부분)이 정확히 성립한다 (2단계 전파 학습만)
+#   출력: <학습 폴더>/explain/ (float32 little-endian, 행 우선, 머리글 없음)
+#     entity_own.f32, entity_text.f32, entity_hop1.f32: 상품·aux 노드의 고유 벡터, 설명 글 몫, 1단계 출력 [노드, 64]
+#     edges.i32, edge_coef.f32, relation_emb.f32: KG 간선 (head, tail, type), 간선 계수 (주의 가중치 ÷ 길이 맞춤 값) [간선, 2단계, 머리 2], 간선 종류 벡터
+#     user_own.f32, user_norm.f32: 사용자 고유 벡터, 단계별 길이 맞춤 값 m1, m2
+#     train_items.txt: n번째 줄 = 사용자 n행이 학습에 쓴 상품 행 (purchases.txt와 달리 valid·test 제외)
+#     manifest.json: 계산식, 학습 출처, 비교한 export/ 파일 해시, 확인 결과, 파일 해시
+#   부분만으로 다시 만든 사용자·상품·aux 벡터가 export/와 같을 때만 (허용 1e-5) explain/가 생긴다
+#   종료 코드: 0 성공 / 2 사용 오류 (export/ 없음, explain/가 이미 있음, 2단계가 아닌 학습) / 3 추적 오류 (입력·export/가 바뀜, 다시 만든 벡터 불일치)
+
+# 추천 이유 측정 재현 (설계서 2.3, 2.4절의 표. 손님 200명 x 상위 10개, 시드 고정)
+python tools/explain_measure.py data/<domain>/train/<YYYYMMDD-HHMMSS>_spike --out <domain>.json   # --cases 0: 문장 빼기 생략
+python tools/explain_measure.py --table wine.json comics.json ...                                  # 여러 도메인의 표 (마크다운)
+#   분해 확인 (몫 합 = 점수), 몫의 구성, 집중도, 반사실 시험 (근거 상품 / 무작위 상품을 기록에서 뺄 때의 순위), 문장 빼기
 
 # 서비스용 투영 텍스트 벡터, 투영 코드, 프로필 프롬프트 내보내기 (텍스트를 쓴 학습 하나에서)
 python tools/export_text_vectors.py data/<domain>/train/<YYYYMMDD-HHMMSS>_spike --examples <item_id>,<item_id>,...
