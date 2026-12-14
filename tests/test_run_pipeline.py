@@ -3,6 +3,7 @@ that is not book runs from its raw/ files and its domain file alone, with the de
 configs, through a fake llama-server, a fake encoder and a short training on the CPU."""
 
 import json
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -159,11 +160,16 @@ def test_other_train_config_trains_again(shop):
     assert shop.cli() == 0 and len(shop.runs()) == 2               # and that one is then skipped too
 
 
-def test_unfinished_training_run_is_not_reused(shop):
+def test_unfinished_training_run_is_not_reused(shop, monkeypatch):
     done_shop(shop)
     [run] = shop.runs()
     record = read_json(run / "meta.json")
     (run / "meta.json").write_text(json.dumps({**record, "status": "incomplete"}), encoding="utf-8")
+    # A run folder is named by the second it starts (train.py refuses an existing one): started within the same
+    # second as the first run, the new run would stop there. Its clock is an hour later, so the names never meet.
+    import train
+    later = train.datetime.now() + timedelta(hours=1)
+    monkeypatch.setattr(train, "datetime", type("Later", (train.datetime,), {"now": classmethod(lambda cls, tz=None: later)}))
     assert shop.cli() == 0 and len(shop.runs()) == 2
 
 
