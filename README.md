@@ -9,7 +9,10 @@ SPiKE 기반 다중 도메인 추천 시스템 (알고리즘 파트).
 mySPiKE/
 ├── validate_dataset.py     input validation for data team submissions   (Step 2)
 ├── preprocess.py           raw/ -> prep/<version>/                       (Step 2)
-├── make_profiles.py        prep/<version>/ -> profile/<version>_<method>/ (Step 3)
+├── make_profiles.py        prep/<version>/ -> profile/<version>_<method>/ (Step 3): the command line; every name of
+│                           profiles/ is also here (make_profiles.<name>) for the scripts and the tests
+├── profiles/               make_profiles.py's code: settings, prompts, prep, raw, llm_server, generate, tracking,
+│                           llm_stages, run (one module per part of the LLM profile design)
 ├── make_embeddings.py      profile/<ver>/llm/ -> profile/<ver>/emb/<encoder>/ (Step 4)
 ├── train.py                prep + profile/<ver>/emb/<encoder>/ -> train/<run>/ (Step 5; from the authors' code, NOTICE.md)
 ├── spike_model.py          the SPiKE model (from the authors' code, NOTICE.md)

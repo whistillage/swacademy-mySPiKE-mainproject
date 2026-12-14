@@ -12,6 +12,8 @@ anthropic = pytest.importorskip("anthropic")
 httpx2 = pytest.importorskip("httpx2")
 
 import make_profiles as mp
+import profiles.prompts as profiles_prompts  # noqa: E402  (where PROMPTS_DIR is read)
+import profiles.llm_server as profiles_server  # noqa: E402  (where make_client is looked up)
 import preprocess as pp
 from dataset_fixtures import write_raw
 from test_make_profiles import TOY_RAW
@@ -288,13 +290,13 @@ def stage(tmp_path, monkeypatch) -> Stage:
     prompts = tmp_path / "prompts"
     prompts.mkdir()
     (prompts / "toy.json").write_text(json.dumps(TOY_PROMPTS), encoding="utf-8")
-    monkeypatch.setattr(mp, "PROMPTS_DIR", prompts)
+    monkeypatch.setattr(profiles_prompts, "PROMPTS_DIR", prompts)
     config = tmp_path / "configs" / "claude-haiku-5-5.json"
     config.parent.mkdir()
     st = Stage(domain, config, FakeClaude())
     st.set_config()
-    real_make_client = mp.make_client
-    monkeypatch.setattr(mp, "make_client", lambda settings, http_client=None: real_make_client(
+    real_make_client = profiles_server.make_client
+    monkeypatch.setattr(profiles_server, "make_client", lambda settings, http_client=None: real_make_client(
         settings, httpx2.AsyncClient(transport=httpx2.MockTransport(lambda request: st.api(request)))))
     return st
 

@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 import make_profiles as mp
+import profiles.prompts as profiles_prompts  # noqa: E402  (where PROMPTS_DIR is read)
 import preprocess as pp
 from dataset_fixtures import write_raw
 
@@ -262,7 +263,7 @@ def test_unimplemented_stage(tmp_path, monkeypatch, stage):
 
 def test_all_checks_the_domain_file_first(tmp_path, monkeypatch):
     """--stage all holds LLM stages and aux_raw, so a missing domain file stops it before item_raw."""
-    monkeypatch.setattr(mp, "PROMPTS_DIR", tmp_path / "prompts")
+    monkeypatch.setattr(profiles_prompts, "PROMPTS_DIR", tmp_path / "prompts")
     run = make_run(make_domain(tmp_path), tmp_path / "qwen3-4b.json", stage="all")
     with pytest.raises(ValueError, match="프롬프트 파일이 없습니다"):
         mp.check_run(run)
@@ -297,7 +298,7 @@ def recorded_stages(tmp_path, monkeypatch):
                 raise fail[stage]
         monkeypatch.setitem(mp.STAGE_RUNNERS, stage, runner)
     write_config(tmp_path / "prompts" / "toy.json", GOOD_PROMPTS)
-    monkeypatch.setattr(mp, "PROMPTS_DIR", tmp_path / "prompts")
+    monkeypatch.setattr(profiles_prompts, "PROMPTS_DIR", tmp_path / "prompts")
     domain = make_domain(tmp_path)
     config = write_config(tmp_path / "qwen3-4b.json", GOOD)
     return [str(domain), "--prep", "v1", "--config", str(config), "--stage", "all"], called, fail
@@ -867,7 +868,7 @@ def toy_run(toy_prep, tmp_path, monkeypatch):
     domain file (prompts/toy.json, read by aux_raw) lives in tmp_path / "prompts"."""
     config = write_config(tmp_path / "configs" / "qwen3-4b.json", GOOD)
     write_config(tmp_path / "prompts" / "toy.json", GOOD_PROMPTS)
-    monkeypatch.setattr(mp, "PROMPTS_DIR", tmp_path / "prompts")
+    monkeypatch.setattr(profiles_prompts, "PROMPTS_DIR", tmp_path / "prompts")
     domain = toy_prep.parent.parent
     return domain, config, domain / "profile" / "v1_qwen3-4b"
 
@@ -1279,7 +1280,7 @@ def test_percentiles():
 # ---------------------------------------------------------------- --domain-file (vehicle_market rolling design 3.4)
 
 def test_domain_file_reads_another_prompts_file(tmp_path, monkeypatch):
-    monkeypatch.setattr(mp, "PROMPTS_DIR", tmp_path / "prompts")
+    monkeypatch.setattr(profiles_prompts, "PROMPTS_DIR", tmp_path / "prompts")
     write_config(tmp_path / "prompts" / "shared.json", GOOD_PROMPTS)          # no toy.json
     run = make_run(make_domain(tmp_path), tmp_path / "qwen3-4b.json", stage="all")
     with pytest.raises(ValueError, match="프롬프트 파일이 없습니다"):

@@ -17,6 +17,8 @@ import numpy as np  # noqa: E402
 
 import make_embeddings as me  # noqa: E402
 import make_profiles as mp  # noqa: E402
+import profiles.prompts as profiles_prompts  # noqa: E402  (where PROMPTS_DIR is read)
+import profiles.llm_server as profiles_server  # noqa: E402  (where make_client is looked up)
 import run_pipeline as rp  # noqa: E402
 from dataset_fixtures import write_raw  # noqa: E402
 from test_make_profiles_llm import FakeServer, raise_  # noqa: E402
@@ -64,10 +66,10 @@ class Shop:
         self.prompts = tmp_path / "prompts"
         self.prompts.mkdir()
         self.write_prompts(SHOP_PROMPTS)
-        monkeypatch.setattr(mp, "PROMPTS_DIR", self.prompts)
+        monkeypatch.setattr(profiles_prompts, "PROMPTS_DIR", self.prompts)
         self.server = FakeServer()
-        real_make_client = mp.make_client
-        monkeypatch.setattr(mp, "make_client", lambda settings, http_client=None: real_make_client(
+        real_make_client = profiles_server.make_client
+        monkeypatch.setattr(profiles_server, "make_client", lambda settings, http_client=None: real_make_client(
             settings, httpx2.AsyncClient(transport=httpx2.MockTransport(lambda request: self.server(request)))))
         encoder = FakeEncoder()
         monkeypatch.setattr(me, "load_encoder", encoder.load)
@@ -247,8 +249,8 @@ def test_server_answer_with_an_error_still_counts_as_on(monkeypatch):
     """Any HTTP answer means something holds the port (and likely the GPU)."""
     settings = mp.load_settings(rp.DEFAULT_PROFILE_CONFIG)
     server = FakeServer(**{"/v1/models": lambda body: httpx2.Response(401, json={"error": {"message": "key"}})})
-    real = mp.make_client
-    monkeypatch.setattr(mp, "make_client", lambda s, http_client=None: real(
+    real = profiles_server.make_client
+    monkeypatch.setattr(profiles_server, "make_client", lambda s, http_client=None: real(
         s, httpx2.AsyncClient(transport=httpx2.MockTransport(server))))
     assert rp.llm_server_answers(settings)
     server.routes["/v1/models"] = raise_(httpx2.ConnectError("refused"))
