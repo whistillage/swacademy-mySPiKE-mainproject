@@ -16,7 +16,6 @@ for _name in ("scipy", "torch_scatter", "torch_geometric", "tensorboard"):
     pytest.importorskip(_name)
 
 import make_profiles as mp  # noqa: E402
-import train as tr  # noqa: E402
 from test_train import DAY, T0, TOY, write_candidates, write_config, write_interactions  # noqa: E402
 from test_vm_scores import CANDIDATES, Cold  # noqa: E402
 

@@ -670,9 +670,10 @@ def aux_raw_profile(prep: Prep, aux: int, links: dict, forward: list, reverse: l
 
 
 def build_aux_raw_profiles(prep: Prep, item_profiles: list, seed: int, item_cap: int,
-                           items_word: str = DEFAULT_AUX_ITEMS_WORD) -> list:
-    """Aux raw profile texts indexed by aux_idx. item_profiles: the item LLM profile texts by item_idx."""
-    links, forward, reverse = aux_edges(prep)
+                           items_word: str = DEFAULT_AUX_ITEMS_WORD, edges: tuple | None = None) -> list:
+    """Aux raw profile texts indexed by aux_idx. item_profiles: the item LLM profile texts by item_idx. edges:
+    aux_edges(prep), when the caller has them already."""
+    links, forward, reverse = edges or aux_edges(prep)
     return [aux_raw_profile(prep, a, links[a], forward[a], reverse[a], item_profiles, seed, item_cap, items_word)
             for a in range(len(prep.aux_names))]
 
@@ -1505,11 +1506,9 @@ def run_aux_raw(run: "Run"):
     domain_file = {} if word == DEFAULT_AUX_ITEMS_WORD else {AUX_ITEMS_WORD: word}
 
     def build(prep: Prep, item_profiles: list):
-        links, forward, reverse = aux_edges(prep)
+        links, forward, reverse = edges = aux_edges(prep)
         cap = run.settings.aux_item_cap
-        texts = [aux_raw_profile(prep, a, links[a], forward[a], reverse[a], item_profiles, run.settings.seed, cap,
-                                 word)
-                 for a in range(len(prep.aux_names))]
+        texts = build_aux_raw_profiles(prep, item_profiles, run.settings.seed, cap, word, edges)
         stats = aux_raw_stats(links, forward, reverse, texts, cap)
         rows = [{"aux_idx": a, "aux_id": prep.aux_ids[a], "text": t} for a, t in enumerate(texts)]
         return rows, stats, (f"완료: {len(texts):,}개, 연결 아이템이 {cap}개를 넘어 무작위로 고른 aux "

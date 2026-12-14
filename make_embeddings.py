@@ -341,7 +341,7 @@ def check_finished(run: Run, config: dict, inputs: dict) -> bool:
         if record.get("outputs", {}).get(npz_name(kind)) != file_hash(out / npz_name(kind)):
             problems.append(f"출력 파일 {npz_name(kind)}이 기록 이후 바뀌었습니다")
     if problems:
-        raise TrackingError(f"임베딩이 이미 있지만 지금과 맞지 않습니다:\n  - " + "\n  - ".join(problems) +
+        raise TrackingError("임베딩이 이미 있지만 지금과 맞지 않습니다:\n  - " + "\n  - ".join(problems) +
                             "\n설정을 바꾸려면 새 이름의 설정 파일을 만들고, 다시 만들려면 폴더를 직접 지우세요")
     return True
 

@@ -110,7 +110,6 @@ SIDES = {"item": Side("item", "export_text", "text_entity_proj", "상품", "상�
          "aux": Side("aux", "export_text_aux", "text_entity_proj", "aux", "KG 노드(상품·aux 공용)")}
 ITEM, USER, AUX = SIDES["item"], SIDES["user"], SIDES["aux"]
 FILES = ITEM.files
-PROFILE_TEXTS, RAW_TEXTS = ITEM.profile_texts, ITEM.raw_texts
 
 
 def parse_examples(text: str, rows: list, side: Side = ITEM) -> list:

@@ -6,7 +6,6 @@ import random
 import sys
 from pathlib import Path
 
-import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
 import make_profiles as mp  # noqa: E402

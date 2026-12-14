@@ -499,7 +499,7 @@ def test_history_days_keeps_the_recent_train_pairs(ours):
     assert sorted(map(tuple, data.train_cf.tolist())) == sorted((u, (u + k) % N_ITEMS) for u in range(N_USERS)
                                                                 for k in (1, 2))
     assert data.train_user_dict[0] == [1, 2] and data.ui_mat.nnz == 12
-    (valid, valid_seen), (_, test_seen) = data.valid_set, data.test_set
+    (_, valid_seen), (_, test_seen) = data.valid_set, data.test_set
     assert valid_seen[0] == [0, 1, 2] and test_seen[0] == [0, 1, 2, 3]   # still every train item left out
     assert data.notes["history"] == {"days": 150, "latest_review": tr.utc(T0 + 200 * DAY),   # of the train pairs
                                      "after": tr.utc(T0 + 50 * DAY), "pairs_kept": 12, "pairs_dropped": 6,
