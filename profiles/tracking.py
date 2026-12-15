@@ -1,4 +1,4 @@
-"""출력과 추적: 파일, 기록(meta.json), 원재료 스테이지 (설계서 8, 10장) (make_profiles.py를 나눈 것, 10-4 D)."""
+"""출력과 추적: 파일, 기록(meta.json), 원재료 스테이지 (make_profiles.py를 나눈 것, 10-4 D)."""
 
 import hashlib
 import json
@@ -260,7 +260,7 @@ def finished_source(meta: dict, source: str, path: Path) -> str:
     one. Returns the output's hash."""
     record = meta["stages"].get(source)
     if not record or record.get("status") != "done" or not path.exists():
-        raise TrackingError(f"{source} 단계가 끝나지 않았습니다. 먼저 --stage {source}를 실행하세요 (설계서 3장 완전성 규칙)")
+        raise TrackingError(f"{source} 단계가 끝나지 않았습니다. 먼저 --stage {source}를 실행하세요")
     digest = file_hash(path)
     if record.get("output") != digest:
         raise TrackingError(f"{path}이 {source} 기록 이후 바뀌었습니다. 지우고 {source}부터 다시 만드세요")

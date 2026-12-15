@@ -170,10 +170,9 @@ def check(p: Pipeline) -> mp.Settings:
         shares = f"한글이 든 리뷰 {reviews:.0%}, 아이템 이름 {names:.0%}"
         if mp.input_language(prompts) != "ko":
             raise ValueError(f"한국어 데이터입니다 ({shares}). 도메인 파일에 \"input_language\": \"ko\"를 적고 "
-                             f"Claude 프로필 설정으로 실행하세요 (도메인 일반화 설계서 7.2절)")
+                             f"Claude 프로필 설정으로 실행하세요")
         if not settings.claude:
-            raise ValueError(f"한국어 데이터는 Claude 프로필 설정으로만 돌립니다 ({shares}, {p.profile_config}) "
-                             f"(도메인 일반화 설계서 7.2절)")
+            raise ValueError(f"한국어 데이터는 Claude 프로필 설정으로만 돌립니다 ({shares}, {p.profile_config})")
     return settings
 
 

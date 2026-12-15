@@ -1,4 +1,4 @@
-"""LLM 한 개체의 프로필 만들기 (설계서 6.2~6.7) (make_profiles.py를 나눈 것, 10-4 D)."""
+"""LLM 한 개체의 프로필 만들기 (make_profiles.py를 나눈 것, 10-4 D)."""
 
 import asyncio
 import re

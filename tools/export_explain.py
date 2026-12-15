@@ -1,5 +1,4 @@
-"""Export the parts of a run's final vectors, so a service can split a score exactly into reasons (stage B,
-「SPiKE 추천 이유 설명 설계서」 2.1, 4.1).
+"""Export the parts of a run's final vectors, so a service can split a score exactly into reasons (stage B).
 
     python tools/export_explain.py data/<domain>/train/<run> [--device cuda]
 

@@ -24,7 +24,6 @@ mySPiKE/
 ├── prompts/                domain files: LLM prompts per domain, e.g. book.json (_sample.json: template)
 ├── tools/                  one-off helpers (e.g. author book data -> spec format)
 ├── tests/                  pytest
-├── docs/                   design documents (PDF), one folder per step: 1_data/ ... 7_experiment/
 └── data/                   project data, not tracked by git
     └── <domain>/
         ├── raw/            data team submission (the 5 spec files only)
@@ -78,7 +77,7 @@ Python 3.10 이상. 패키지 파일은 두 개다: `requirements.txt`(가벼운
 
 ## LLM 서버 (llama.cpp)
 
-LLM 단계는 llama.cpp의 `llama-server`(OpenAI 호환 API)에 요청한다. 토큰 수도 서버의 API(`/apply-template`, `/tokenize`, `/detokenize`)로 세므로 토크나이저는 따로 받지 않는다 (「LLM 프로필 설계서」 6.1절, 6.4절).
+LLM 단계는 llama.cpp의 `llama-server`(OpenAI 호환 API)에 요청한다. 토큰 수도 서버의 API(`/apply-template`, `/tokenize`, `/detokenize`)로 세므로 토크나이저는 따로 받지 않는다.
 
 | 항목 | 사용한 것 (book, RTX 5060 8GB) |
 |---|---|
@@ -97,11 +96,11 @@ LD_LIBRARY_PATH=. ./llama-server -m Qwen3-4B-Q4_K_M.gguf --alias Qwen3-4B --jinj
 - **`-c`는 `--parallel` × 설정의 `context_length` 이상.** 슬롯 4개 × 8192 = 32768. 슬롯당 문맥이 `context_length`보다 작으면 시작할 때 멈춘다. `--parallel`은 설정의 `concurrency`와 같게 둔다.
 - 서버 주소는 설정의 `base_url`(`http://localhost:8080/v1`). API 키는 설정의 `api_key_env`가 가리키는 환경변수(`LLAMA_API_KEY`)에서 읽고, 없으면 아무 값을 보낸다 (로컬 서버는 확인하지 않음).
 - book에서 GPU 메모리 약 7.2GB. LLM 세 단계(호출 46,751건)에 약 9시간 40분이 걸렸다 (아이템 8,475개 2시간 15분, aux 23,330개 3시간 20분, 사용자 14,946명 4시간 7분).
-- temperature 0, 같은 seed여도 결과는 실행마다 다르다. 같은 입력의 book 아이템 68개를 다시 만들었더니 글자까지 같은 것은 9개였다 (「개선 사항」 4.12절). 그래서 만든 프로필은 다시 만들지 않고 재사용한다.
+- temperature 0, 같은 seed여도 결과는 실행마다 다르다. 같은 입력의 book 아이템 68개를 다시 만들었더니 글자까지 같은 것은 9개였다. 그래서 만든 프로필은 다시 만들지 않고 재사용한다.
 
 ## Claude API
 
-LLM 단계는 llama-server 대신 Claude API로도 만들 수 있다 (「LLM 프로필 설계서」 6.7절). 설정 파일에 `"backend": "claude"`가 있으면 그렇게 한다 (`configs/profile/claude-haiku-5-5.json`). 로컬 서버가 GPU를 쓰지 않으므로 `run_pipeline.py`는 서버 확인을 건너뛰고 한 명령으로 학습까지 간다.
+LLM 단계는 llama-server 대신 Claude API로도 만들 수 있다. 설정 파일에 `"backend": "claude"`가 있으면 그렇게 한다 (`configs/profile/claude-haiku-5-5.json`). 로컬 서버가 GPU를 쓰지 않으므로 `run_pipeline.py`는 서버 확인을 건너뛰고 한 명령으로 학습까지 간다.
 
 ```bash
 pip install -r requirements.txt              # anthropic 포함
@@ -119,7 +118,7 @@ python run_pipeline.py data/<domain> --profile-config configs/profile/claude-hai
 
 ## 텍스트 인코더
 
-`make_embeddings.py`는 LLM 프로필 글을 문장 인코더로 1024차원 벡터로 바꾼다 (「임베딩 설계서」).
+`make_embeddings.py`는 LLM 프로필 글을 문장 인코더로 1024차원 벡터로 바꾼다.
 
 | 항목 | 사용한 것 (book, RTX 5060 8GB) |
 |---|---|
@@ -155,21 +154,21 @@ R@20이 저자 재실행보다 8.8% 낮다. 다만 아래처럼 조건이 달라
 
 - 분할 차이로는 recall 차이가 설명되지 않는다. train 인기순 추천의 R@20은 두 분할에서 거의 같다 (저자 test 0.0571, 우리 test 0.0591).
 - NDCG는 사용자당 정답이 적으면 낮게 나온다. 인기순 추천도 우리 분할에서 낮다 (N@20 0.0323 → 0.0292). 그래서 NDCG는 두 분할 사이에서 바로 비교하지 않는다.
-- 프로필 LLM의 영향과 리뷰 범위의 영향은 이 결과만으로 나눌 수 없다. 자세한 비교와 실행 기록은 「book 학습 결과 보고서」, 대조 실험(Step 7)은 「개선 사항」 5.6절.
+- 프로필 LLM의 영향과 리뷰 범위의 영향은 이 결과만으로 나눌 수 없다.
 
 ## 새 도메인 추가
 
-구축팀이 새 도메인 데이터를 주면 코드를 고치지 않고 아래 순서로 학습까지 돌린다 (「도메인 일반화 설계서」 3장).
+구축팀이 새 도메인 데이터를 주면 코드를 고치지 않고 아래 순서로 학습까지 돌린다.
 
 **새로 써야 하는 파일은 두 가지뿐이다.**
 
 | 파일 | 누가 | 내용 |
 |---|---|---|
-| `data/<domain>/raw/` 5개 파일 | 구축팀 | 「데이터 명세서」의 형식. 데이터 카드 같은 설명 파일은 `raw/` 밖 `data/<domain>/`에 둔다 |
+| `data/<domain>/raw/` 5개 파일 | 구축팀 | `interactions.jsonl`, `items.csv`, `kg.csv`, `auxs.csv`, `relations.csv`. 데이터 카드 같은 설명 파일은 `raw/` 밖 `data/<domain>/`에 둔다 |
 | `prompts/<domain>.json` | 도메인 담당자 (알고리즘 파트 검토) | `prompts/_sample.json`을 복사해 LLM 프롬프트 3개(`item`, `aux`, `user`)를 쓴다. 선택으로 `aux_items_word`(aux 원시 프로필 첫 줄 `... associated with the following <단어>:`의 단어, 기본 `works`), `input_language`(`en` 기본 / `ko`, 아래) |
 
 - 도메인 이름(`<domain>`)은 영어 소문자, 숫자, `_`만 쓰고 `_`로 시작하지 않는다.
-- 리뷰나 아이템 이름의 10% 이상에 한글이 있으면 한국어 데이터로 보고 파이프라인이 시작 전에 멈춘다. 한국어 데이터는 도메인 파일에 `"input_language": "ko"`를 적고 Claude 프로필 설정(`configs/profile/claude-haiku-5-5.json`)으로 돌린다. 프롬프트에 영어로 답하라고 적어, 프로필(그리고 영어 인코더가 읽는 글)은 영어로 만든다 (「도메인 일반화 설계서」 7.2절).
+- 리뷰나 아이템 이름의 10% 이상에 한글이 있으면 한국어 데이터로 보고 파이프라인이 시작 전에 멈춘다. 한국어 데이터는 도메인 파일에 `"input_language": "ko"`를 적고 Claude 프로필 설정(`configs/profile/claude-haiku-5-5.json`)으로 돌린다. 프롬프트에 영어로 답하라고 적어, 프로필(그리고 영어 인코더가 읽는 글)은 영어로 만든다.
 
 **순서**
 
@@ -236,7 +235,7 @@ python make_profiles.py data/<domain> --prep v1 --config configs/profile/qwen3-4
 #   종료 코드: 0 성공 / 2 설정 오류 / 3 prep·추적 오류 / 4 미완료 (일부 실패) / 5 서버 오류
 #   완료된 단계는 건너뛴다. 다시 만들려면 출력 파일을 직접 지운다.
 #   LLM 단계가 중간에 멈추거나 미완료로 끝나면 같은 명령으로 다시 실행한다 (성공한 것은 건너뜀).
-#     내용 실패(content_failed)는 같은 seed로 다시 보내므로 대개 다시 실패한다 (설계서 6.5절).
+#     내용 실패(content_failed)는 같은 seed로 다시 보내므로 대개 다시 실패한다.
 #   설정이나 프롬프트를 바꾸려면 새 이름의 설정 파일을 만든다 (새 폴더가 생김).
 
 # 텍스트 임베딩 (프로필의 item_llm, aux_llm, user_llm이 끝나야 실행된다)
@@ -266,12 +265,12 @@ python tools/export_embeddings.py data/<domain>/train/<YYYYMMDD-HHMMSS>_spike
 #       상품·사용자 벡터와 코사인으로 비교한다 (정렬 학습이 길이 1로 만든 벡터의 코사인을 텍스트 코사인에 맞춤)
 #     sample_scores.csv: 확인용 사용자 3명 x 상위 상품 5개와 점수 (산 상품 제외)
 #     purchases.txt: n번째 줄 = 사용자 n행이 산 상품의 행 번호 (train, valid, test 전부, 오름차순, 공백 구분)
-#     items.csv, kg.csv, auxs.csv, relations.csv: 데이터 명세서 형식. 학습에 쓴 prep에서 만들어 모델이 아는 상품만
+#     items.csv, kg.csv, auxs.csv, relations.csv: raw/ 5개 파일과 같은 형식. 학습에 쓴 prep에서 만들어 모델이 아는 상품만
 #     manifest.json: 형식(formatVersion 2), 학습 출처, 확인 결과, 파일 해시
 #   내보낸 파일로 test 점수를 다시 계산해 meta.json과 맞고, 다시 읽은 aux 벡터가 모델 출력과 같을 때만 export/가 생긴다
 #   종료 코드: 0 성공 / 2 사용 오류 (끝나지 않은 학습, export/가 이미 있음) / 3 추적 오류 (학습 후 입력이 바뀜, 점수 불일치)
 
-# 추천 이유용 부분 값 내보내기 (export/가 있는 학습 하나에서. 「SPiKE 추천 이유 설명 설계서」 4.1절)
+# 추천 이유용 부분 값 내보내기 (export/가 있는 학습 하나에서)
 python tools/export_explain.py data/<domain>/train/<YYYYMMDD-HHMMSS>_spike
 #   최종 벡터를 부분의 일차 결합으로 나눌 값: 점수 = Σ (사용자 쪽 부분 × 상품 쪽 부분)이 정확히 성립한다 (2단계 전파 학습만)
 #   출력: <학습 폴더>/explain/ (float32 little-endian, 행 우선, 머리글 없음)
@@ -283,7 +282,7 @@ python tools/export_explain.py data/<domain>/train/<YYYYMMDD-HHMMSS>_spike
 #   부분만으로 다시 만든 사용자·상품·aux 벡터가 export/와 같을 때만 (허용 1e-5) explain/가 생긴다
 #   종료 코드: 0 성공 / 2 사용 오류 (export/ 없음, explain/가 이미 있음, 2단계가 아닌 학습) / 3 추적 오류 (입력·export/가 바뀜, 다시 만든 벡터 불일치)
 
-# 추천 이유 측정 재현 (설계서 2.3, 2.4절의 표. 손님 200명 x 상위 10개, 시드 고정)
+# 추천 이유 측정 재현 (손님 200명 x 상위 10개, 시드 고정)
 python tools/explain_measure.py data/<domain>/train/<YYYYMMDD-HHMMSS>_spike --out <domain>.json   # --cases 0: 문장 빼기 생략
 python tools/explain_measure.py --table wine.json comics.json ...                                  # 여러 도메인의 표 (마크다운)
 #   분해 확인 (몫 합 = 점수), 몫의 구성, 집중도, 반사실 시험 (근거 상품 / 무작위 상품을 기록에서 뺄 때의 순위), 문장 빼기
@@ -342,7 +341,7 @@ python tools/holdout_items.py data/<domain> ids.txt data/<새 도메인>
 #   새 도메인은 다른 도메인과 같이 prompts/<새 도메인>.json을 두고 run_pipeline.py로 돌린다
 #   종료 코드: 0 완료 / 2 사용 오류 (items.csv에 없는 ID, 두 번 나온 ID, raw/가 이미 있음) / 3 다시 읽은 출력이 예상과 다름
 
-# vehicle_market 시간 순서 평가 (Step 7, 「vehicle_market 시간 순서 평가 설계서」). Claude API 키와 채점 가상 환경이 필요하다
+# vehicle_market 시간 순서 평가 (Step 7). Claude API 키와 채점 가상 환경이 필요하다
 python tools/vm_rolling_run.py trial --device cuda          # 학습 설정 시험 (한 번. 결과가 configs/train/vm-rolling.json)
 python tools/vm_rolling_run.py run <실험> --train-config configs/train/vm-rolling.json --device cuda
 #   실험: main, norev, nokg, nomkt, nofta, textoff, qtr (평가 분기 2025Q4 ~ 2026Q3), ops (2026Q4 운영 추천)
@@ -354,40 +353,3 @@ python tools/vm_rolling_run.py run <실험> --train-config configs/train/vm-roll
 #     recommendations_eval.csv, score/. ops는 recommendations.csv)
 #   끝난 단계는 건너뛴다. 멈추면 같은 명령으로 다시 실행한다
 ```
-
-## 문서 (`docs/`)
-
-문서는 단계별 폴더(`1_data/` … `7_experiment/`)에 둔다. 여러 단계에 걸친 문서는 `docs/` 바로 아래에 둔다.
-
-| 문서 | 내용 |
-|---|---|
-| 1_data/SPiKE_데이터_명세서 | 구축팀 제출 형식 (raw/ 5개 파일) |
-| 1_data/SPiKE_데이터셋_구조_보고서 | 저자 배포 데이터 분석 |
-| 2_preprocessing/SPiKE_데이터_전처리_설계서 | Step 2 설계 |
-| 2_preprocessing/SPiKE_데이터_전처리_구현_결과_보고서 | 검증·전처리 구현과 확인 결과 |
-| 3_profile/SPiKE_LLM_프로필_설계서 | Step 3 원시·LLM 프로필 설계 |
-| 4_embedding/SPiKE_임베딩_설계서 | Step 4 프로필 텍스트 임베딩 설계와 book 실행 결과 |
-| 5_training/SPiKE_학습_설계서 | Step 5 학습 설계와 book 결과: 저자 코드 가져오기, 우리 데이터 연결, valid로 모델 고르기, 저자 숫자와의 비교 |
-| 5_training/SPiKE_book_학습_결과_보고서 | book 학습 실행의 기록 (Step 7 실험의 기준): 입력·설정·환경, 결과와 학습 곡선, 저자 결과와의 비교, 시간·메모리, 실행 간 차이 |
-| 6_generalization/SPiKE_도메인_일반화_설계서 | Step 6 설계와 결과: 도메인마다 달라지는 것, 새 도메인 추가 절차, 도메인 파일, 한 명령 파이프라인, 프롬프트 시험 생성 |
-| 7_experiment/SPiKE_interior_학습_결과_보고서 | interior 첫 전체 실행의 기록 (Step 7 interior 실험의 기준): 단계별 시간과 결과, 입력·설정·환경, 결과와 학습 곡선, 인기순 추천·book과의 비교 |
-| 7_experiment/SPiKE_interior_반복_학습_실험_보고서 | Step 7 첫 실험: interior를 같은 설정으로 반복 학습했을 때 결과의 차이와, 이후 실험의 비교 기준 |
-| 7_experiment/SPiKE_interior_텍스트_제거_실험_보고서 | Step 7 두 번째 실험: interior에서 프로필 텍스트를 끄고 학습한 결과 (v2 seed 3개, v3 + Claude 프로필 1회)와, 텍스트가 성능을 올리지 못한 원인 분석, 지식 그래프 변경의 몫 |
-| 7_experiment/SPiKE_interior_dining_v3_학습_결과_보고서 | 구축팀 v3 데이터 + Claude API 프로필로 한 전체 실행의 기록 (v3 실험의 기준): v2와 달라진 것, 결과와 판단, 추천 특성, 서비스용 벡터 내보내기 |
-| 7_experiment/SPiKE_interior_dining_v4_학습_결과_보고서 | 구축팀 dining v4a(카테고리 정리) · v4b(카테고리 짝 관계) 실행의 기록: v3와 같은 test로 한 비교와 판단, 학습을 멈춘 지점과 점수 차이, 추천의 카테고리 구성, 옮긴 상품의 상품 이웃, Other Dining Accessories, API 한도로 멈췄다 이어서 만든 v4a 프로필의 확인 |
-| 7_experiment/SPiKE_interior_room_v1_학습_결과_보고서 | 구축팀의 두 번째 interior 데이터셋(방 꾸미기) 첫 전체 실행의 기록 (room 실험의 기준): dining과 다른 점, 결과와 인기순 비교, 추천 특성, 다음 실험 후보 |
-| 7_experiment/SPiKE_interior_room_v4_학습_결과_보고서 | 구축팀 room v4 데이터의 기록: 카테고리 짝 관계(v4b)와 전파 층 3의 효과, 같은 데이터 두 번 학습으로 잰 흔들림과 판단, 추천의 카테고리 구성과 상품 이웃, 구축팀에 보낸 벡터 |
-| 7_experiment/SPiKE_interior_room_v4b_mu3_학습_결과_보고서 | 구축팀 room v4b_mu3(사용자 최소 리뷰 3건, 상호작용 3.7배) 실행의 기록: 8 GB GPU에 맞춘 기준점 비율 0.07, 인기순 대비와 train 상품 수별 비교, v4b에도 있던 사용자의 비교, 추천의 카테고리 구성과 상품 이웃, 리뷰 3건 사용자의 프로필과 Haiku 사용량, 구축팀에 보낸 벡터 |
-| 7_experiment/SPiKE_supply_v1_학습_결과_보고서 | 첫 한국어 도메인 supply(자동차 공급망 대체 조달) 첫 전체 실행의 기록: 정한 것(한국어 처리, 사용자 기준, 학습 설정 2가지), 전체 순위와 품목 안 순위 평가, 데이터 부족, 구축팀 요청 |
-| 7_experiment/SPiKE_supply_v2_학습_결과_보고서 | supply v2(수출 경로, 분기 사용자 추가) 첫 전체 실행의 기록: 학습 없는 규칙과의 비교, 점수가 높은 이유(분기 사용자), 기업 사용자의 품목 안 순위, 데이터 품질, 구축팀 요청 |
-| 7_experiment/SPiKE_supplement_v1_학습_결과_보고서 | 영양제 추천 도메인 supplement 첫 전체 실행의 기록 (supplement 실험의 기준): 정한 것(사용자 10건·상품 5건 기준, 구축팀 도메인 파일), 결과와 인기순 비교, 상담 권유 문장, 추천 특성, 전체 데이터에 필요한 GPU |
-| 7_experiment/SPiKE_supplement_v2_학습_결과_보고서 | supplement v2(구축팀 KG 정리, 도메인 파일 v2) 실행의 기록 (supplement v2 실험의 기준): 정한 것(관계 14개 모두 학습), v1과 같은 분할로 짝지은 비교와 seed 반복으로 본 흔들림, 이미 산 브랜드·새 브랜드와 인기 구간별 적중, 상담 권유 문장과 단어 제한, 구축팀에 보낸 벡터(aux·인코더 벡터 포함) |
-| 7_experiment/SPiKE_supplement_텍스트_제거_실험_보고서 | supplement v2에서 텍스트 학습을 끈 실험(구축팀 요청 7)의 기록: seed 2개씩 켬 · 끔 비교와 판단, 학습 곡선, 추천의 다양성 · 인기 쏠림, 이미 산 브랜드 · 새 브랜드 적중, 상품 텍스트가 담은 정보, 구축팀에 줄 답과 다음 실험 후보 |
-| 7_experiment/SPiKE_poetry_v2_학습_결과_보고서 | 시집 추천 도메인 poetry(Goodreads) 첫 전체 실행의 기록 (poetry 실험의 기준): v1에서 멈춘 이유와 v2, 결과와 인기순·학습 없는 규칙 비교, 리뷰 없는 책의 "정보가 없다" 프로필, 비슷한 책 연결, 추천 특성 |
-| 7_experiment/SPiKE_vehicle_market_시간순서_평가_설계서 | vehicle_market(시장별로 다음 분기에 수입이 늘 차종×원산지 맞히기)를 시간 순서로 평가하는 설계 (Step 7): 시간으로 자르기와 두 번 학습, 검증 지표와 고른 이유, 누수 점검, 자료 폴더, 제거 실험, 콜드 스타트, 채점, 2026Q4 운영 추천, 구현 스텝과 커밋 |
-| 7_experiment/SPiKE_vehicle_market_시간순서_평가_결과_보고서 | vehicle_market 시간 순서 평가의 결과 (Step 7): 학습 설정 시험과 이력 기간, 기준선·구축팀 LightGBM 비교와 추세 목표를 넘지 못한 이유, 분기별, 현대·기아 후보, 콜드 스타트 두 방법, 제거 실험과 (가), 누수 점검, 2026Q4 운영 추천의 한계, 정한 것과 다음 실험 후보 |
-| 7_experiment/SPiKE_wine_v1_학습_결과_보고서 | 개인 맞춤 와인 추천 도메인 wine 첫 전체 실행의 기록 (wine 실험의 기준): 받은 형식의 변환, 시간 순서 분할(`--time-split`)과 숫자 누수, 정한 것(배경지식 채우기를 뺀 도메인 파일, 최근 순 프로필), seed 2개의 결과와 인기순 비교, 사용자 그룹별 · WineEnthusiast 매칭 단계별 분석, 인기 쏠림, 설명서 요청 중 하지 않은 것과 다음 실험 후보 |
-| 7_experiment/SPiKE_wine_v2_학습_결과_보고서 | 구축팀 wine 마지막 요청의 기록: 1순위 신규 사용자 실험 (사용자 759명을 빼고 학습, spike_foldin · spike_native · hybrid와 앱 방식 비교, 계산 시간, spike_native 가능 여부), 2순위 WineEnthusiast 제외 비교 (전체 · 사용자별 짝 비교, 매칭 단계별, 추천이 좁아지는 이유), 구축팀에 줄 결과, 다음 실험 후보 |
-| 7_experiment/SPiKE_comics_v1_학습_결과_보고서 | 만화 추천 도메인 comics(Goodreads, 시리즈 단위) 첫 전체 실행의 기록 (comics 실험의 기준): 정한 것(무작위 분할, 배경지식 채우기를 남긴 도메인 파일), 결과와 인기순 · 학습 없는 규칙 비교, 비슷한 책 연결, 배경지식의 틀린 사실, 추천 특성(인기 쏠림, 같은 작가 · 프랜차이즈), 시리즈와 단행본, 구축팀에 보낸 벡터, 다음 실험 후보 |
-| SPiKE_데이터_디렉토리_규약 | data/ 폴더 구조 |
-| SPiKE_개선_사항 | 추후 과제, 알려진 한계, 구축팀 데이터 개선 요청 (계속 갱신) |

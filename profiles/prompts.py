@@ -1,4 +1,4 @@
-"""프롬프트 파일 (설계서 7장, 도메인 일반화 설계서 4.1·7.2) (make_profiles.py를 나눈 것, 10-4 D)."""
+"""프롬프트 파일 (make_profiles.py를 나눈 것, 10-4 D)."""
 
 import json
 from pathlib import Path

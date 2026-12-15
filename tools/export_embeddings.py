@@ -264,7 +264,7 @@ def manifest(run: Path, meta: dict, dim: int, n_users: int, n_items: int, n_aux:
         "purchases": {"file": "purchases.txt",
                       "note": "n번째 줄 = 사용자 n행이 데이터(train, valid, test)에서 산 상품의 행 번호. 오름차순, 공백 구분"},
         "attributes": {"files": list(SPEC_COLUMNS), "rows": {name: len(rows) for name, rows in tables.items()},
-                       "note": "「데이터 명세서」 형식과 ID. 학습에 쓴 prep에서 만들어 모델이 아는 상품만 들어 있다. "
+                       "note": "학습 데이터(raw/ 5개 파일)와 같은 형식과 ID. 학습에 쓴 prep에서 만들어 모델이 아는 상품만 들어 있다. "
                                "items.csv의 n번째 행 = 상품 n행"},
         "source": {"run": f"data/{meta['domain']}/train/{run.name}", "prepVersion": meta["prep_version"],
                    "profileVersion": meta["profile_version"], "embedding": meta["embedding"],

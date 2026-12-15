@@ -1,4 +1,4 @@
-"""한 번의 실행, 명령줄, 진행 (설계서 9장) (make_profiles.py를 나눈 것, 10-4 D)."""
+"""한 번의 실행, 명령줄, 진행 (make_profiles.py를 나눈 것, 10-4 D)."""
 
 import argparse
 from dataclasses import dataclass, replace

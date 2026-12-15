@@ -1,4 +1,4 @@
-"""원재료 프로필: 문장, 표집, item·aux·user의 원재료 글 (설계서 4~5장) (make_profiles.py를 나눈 것, 10-4 D)."""
+"""원재료 프로필: 문장, 표집, item·aux·user의 원재료 글 (make_profiles.py를 나눈 것, 10-4 D)."""
 
 import csv
 import random

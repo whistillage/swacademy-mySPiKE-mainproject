@@ -1,4 +1,4 @@
-"""스테이지 목록, 설정 파일 (LLM 프로필 설계서 9장) (make_profiles.py를 나눈 것, 10-4 D)."""
+"""스테이지 목록, 설정 파일 (make_profiles.py를 나눈 것, 10-4 D)."""
 
 import json
 import re

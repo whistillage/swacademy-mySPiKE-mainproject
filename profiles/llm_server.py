@@ -1,4 +1,4 @@
-"""LLM 서버와 클라이언트, 토큰 세기, 리뷰 줄이기 (설계서 6장) (make_profiles.py를 나눈 것, 10-4 D)."""
+"""LLM 서버와 클라이언트, 토큰 세기, 리뷰 줄이기 (make_profiles.py를 나눈 것, 10-4 D)."""
 
 import os
 

@@ -1,4 +1,4 @@
-"""LLM 스테이지: 실행, 기록, 이어하기 (설계서 6.6) (make_profiles.py를 나눈 것, 10-4 D)."""
+"""LLM 스테이지: 실행, 기록, 이어하기 (make_profiles.py를 나눈 것, 10-4 D)."""
 
 import asyncio
 import hashlib

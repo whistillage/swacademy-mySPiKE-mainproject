@@ -1,4 +1,4 @@
-"""Measure how a run's scores split into reasons (stage B, 「SPiKE 추천 이유 설명 설계서」 2.3, 2.4, 9.1).
+"""Measure how a run's scores split into reasons (stage B).
 
     python tools/explain_measure.py data/<domain>/train/<run> [--users 200] [--cases 40] [--out out.json]
     python tools/explain_measure.py --table wine.json comics.json ...      (the design doc's tables)
